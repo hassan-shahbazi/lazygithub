@@ -1212,7 +1212,7 @@ index 04d035388..cce7b58da 100644
  		Suggestions:     NewSuggestionsContext(c),
  		Normal:          NewMainContext(c.Views().Main, "main", NORMAL_MAIN_CONTEXT_KEY, c),
 diff --git a/pkg/gui/controllers.go b/pkg/gui/controllers.go
-index 39d03ef9d..778778294 100644
+index 39d03ef9d..e92818234 100644
 --- a/pkg/gui/controllers.go
 +++ b/pkg/gui/controllers.go
 @@ -161,6 +161,7 @@ func (gui *Gui) resetHelpersAndControllers() {
@@ -1231,7 +1231,23 @@ index 39d03ef9d..778778294 100644
  		gui.State.Contexts.Branches,
  		gui.State.Contexts.RemoteBranches,
  		gui.State.Contexts.Files,
-@@ -300,6 +302,10 @@ func (gui *Gui) resetHelpersAndControllers() {
+@@ -250,6 +252,7 @@ func (gui *Gui) resetHelpersAndControllers() {
+ 		gui.State.Contexts.Branches,
+ 		gui.State.Contexts.RemoteBranches,
+ 		gui.State.Contexts.Tags,
++		gui.State.Contexts.PullRequests,
+ 		gui.State.Contexts.LocalCommits,
+ 		gui.State.Contexts.ReflogCommits,
+ 		gui.State.Contexts.SubCommits,
+@@ -285,6 +288,7 @@ func (gui *Gui) resetHelpersAndControllers() {
+ 	controllers.AttachControllers(gui.State.Contexts.Normal,
+ 		mainViewController,
+ 		verticalScrollControllerFactory.Create(gui.State.Contexts.Normal),
++		controllers.NewPullRequestsMainViewController(common, pullRequestsController),
+ 	)
+ 
+ 	controllers.AttachControllers(gui.State.Contexts.NormalSecondary,
+@@ -300,6 +304,10 @@ func (gui *Gui) resetHelpersAndControllers() {
  		tagsController,
  	)
  
@@ -2266,6 +2282,64 @@ index 000000000..bb19291e8
 +
 +func (self *PullRequestsController) context() *context.PullRequestsContext {
 +	return self.c.Contexts().PullRequests
++}
+diff --git a/pkg/gui/controllers/pull_requests_main_view_controller.go b/pkg/gui/controllers/pull_requests_main_view_controller.go
+new file mode 100644
+index 000000000..d585ae65f
+--- /dev/null
++++ b/pkg/gui/controllers/pull_requests_main_view_controller.go
+@@ -0,0 +1,52 @@
++package controllers
++
++import (
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++)
++
++// PullRequestsMainViewController lends the pull requests tab's keys to the main view
++// while it is focused from that tab, ahead of the main view's and the global ones.
++type PullRequestsMainViewController struct {
++	baseController
++	c            *ControllerCommon
++	pullRequests *PullRequestsController
++}
++
++var _ types.IController = &PullRequestsMainViewController{}
++
++func NewPullRequestsMainViewController(c *ControllerCommon, pullRequests *PullRequestsController) *PullRequestsMainViewController {
++	return &PullRequestsMainViewController{c: c, pullRequests: pullRequests}
++}
++
++func (self *PullRequestsMainViewController) GetKeybindings(opts types.KeybindingsOpts) []*types.Binding {
++	bindings := self.pullRequests.GetKeybindings(opts)
++	for _, binding := range bindings {
++		disabledReason := binding.GetDisabledReason
++		binding.GetDisabledReason = func() *types.DisabledReason {
++			if !self.showingPullRequest() {
++				return &types.DisabledReason{AllowFurtherDispatching: true}
++			}
++			if disabledReason == nil {
++				return nil
++			}
++			return disabledReason()
++		}
++		original := *binding
++		description := original.GetDescription
++		binding.DescriptionFunc = func() string {
++			if !self.showingPullRequest() {
++				return ""
++			}
++			return description()
++		}
++	}
++	return bindings
++}
++
++func (self *PullRequestsMainViewController) Context() types.Context {
++	return self.c.Contexts().Normal
++}
++
++func (self *PullRequestsMainViewController) showingPullRequest() bool {
++	return self.c.Context().CurrentSide() == self.c.Contexts().PullRequests
 +}
 diff --git a/pkg/gui/presentation/icons/git_icons.go b/pkg/gui/presentation/icons/git_icons.go
 index af292b380..a524a5637 100644
