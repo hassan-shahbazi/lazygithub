@@ -1111,6 +1111,34 @@ index 140defcf3..68461c317 100644
  		},
  		Worktree: WorktreeConfig{
  			DefaultPath: "",
+diff --git a/pkg/gocui/gui.go b/pkg/gocui/gui.go
+index afc71a2ed..cd530c3a4 100644
+--- a/pkg/gocui/gui.go
++++ b/pkg/gocui/gui.go
+@@ -2038,6 +2038,7 @@ func IsMouseScrollKey(keyName KeyName) bool {
+ func (g *Gui) execKeybindings(v *View, ev *GocuiEvent) error {
+ 	var globalKb *keybinding
+ 	var matchingParentViewKb *keybinding
++	declined := false
+ 
+ 	if g.IsPasting && v != nil && !v.Editable {
+ 		return nil
+@@ -2075,10 +2076,13 @@ func (g *Gui) execKeybindings(v *View, ev *GocuiEvent) error {
+ 				return err
+ 			}
+ 
++			// A later binding of the same view can still take the key, so the pull
++			// requests tab's main view keys can step aside for the main view's own.
++			declined = true
+ 			matchingParentViewKb = nil
+-			break
++			continue
+ 		}
+-		if matchingParentViewKb == nil && v != nil && g.matchView(v.ParentView, kb) {
++		if !declined && matchingParentViewKb == nil && v != nil && g.matchView(v.ParentView, kb) {
+ 			matchingParentViewKb = kb
+ 		}
+ 		if globalKb == nil && kb.viewName == "" {
 diff --git a/pkg/gui/context/context.go b/pkg/gui/context/context.go
 index 280f45642..6837241a8 100644
 --- a/pkg/gui/context/context.go
