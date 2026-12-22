@@ -1,9 +1,9 @@
 diff --git a/pkg/commands/git_commands/github_pull_requests.go b/pkg/commands/git_commands/github_pull_requests.go
 new file mode 100644
-index 000000000..3b9fd5ca7
+index 000000000..44d30b71e
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests.go
-@@ -0,0 +1,884 @@
+@@ -0,0 +1,880 @@
 +package git_commands
 +
 +import (
@@ -13,6 +13,7 @@ index 000000000..3b9fd5ca7
 +	"fmt"
 +	"io"
 +	"net/http"
++	"sort"
 +	"strings"
 +	"time"
 +
@@ -535,32 +536,28 @@ index 000000000..3b9fd5ca7
 +            createdAt
 +          }
 +          ... on PullRequestReview {
++            id
 +            isMinimized
 +            minimizedReason
 +            author { login }
 +            state
 +            body
 +            createdAt
-+            comments(first: 50) {
-+              nodes {
-+                id
-+                isMinimized
-+                minimizedReason
-+                author { login }
-+                body
-+                path
-+                createdAt
-+              }
-+            }
 +          }
 +        }
 +      }
-+      reviewThreads(first: 100) {
++      reviewThreads(last: 100) {
 +        nodes {
 +          isResolved
 +          comments(first: 100) {
 +            nodes {
-+              id
++              isMinimized
++              minimizedReason
++              author { login }
++              body
++              path
++              createdAt
++              pullRequestReview { id }
 +            }
 +          }
 +        }
@@ -630,17 +627,6 @@ index 000000000..3b9fd5ca7
 +						Body            string                        `json:"body"`
 +						CreatedAt       string                        `json:"createdAt"`
 +						State           string                        `json:"state"`
-+						Comments        struct {
-+							Nodes []struct {
-+								ID              string                        `json:"id"`
-+								IsMinimized     bool                          `json:"isMinimized"`
-+								MinimizedReason string                        `json:"minimizedReason"`
-+								Author          *models.GithubRepositoryOwner `json:"author"`
-+								Body            string                        `json:"body"`
-+								Path            string                        `json:"path"`
-+								CreatedAt       string                        `json:"createdAt"`
-+							} `json:"nodes"`
-+						} `json:"comments"`
 +					} `json:"nodes"`
 +				} `json:"timelineItems"`
 +				ReviewThreads struct {
@@ -648,7 +634,15 @@ index 000000000..3b9fd5ca7
 +						IsResolved bool `json:"isResolved"`
 +						Comments   struct {
 +							Nodes []struct {
-+								ID string `json:"id"`
++								IsMinimized       bool                          `json:"isMinimized"`
++								MinimizedReason   string                        `json:"minimizedReason"`
++								Author            *models.GithubRepositoryOwner `json:"author"`
++								Body              string                        `json:"body"`
++								Path              string                        `json:"path"`
++								CreatedAt         string                        `json:"createdAt"`
++								PullRequestReview *struct {
++									ID string `json:"id"`
++								} `json:"pullRequestReview"`
 +							} `json:"nodes"`
 +						} `json:"comments"`
 +					} `json:"nodes"`
@@ -752,77 +746,79 @@ index 000000000..3b9fd5ca7
 +		}
 +	}
 +
-+	// Build resolved-thread map: inline comment id -> (threadFirstId, threadSize)
-+	resolvedThreadMap := map[string]struct {
-+		firstID string
-+		size    int
-+	}{}
-+	for _, rt := range pr.ReviewThreads.Nodes {
-+		if !rt.IsResolved || len(rt.Comments.Nodes) == 0 {
-+			continue
-+		}
-+		firstID := rt.Comments.Nodes[0].ID
-+		for _, c := range rt.Comments.Nodes {
-+			resolvedThreadMap[c.ID] = struct {
-+				firstID string
-+				size    int
-+			}{firstID: firstID, size: len(rt.Comments.Nodes)}
-+		}
++	// A group is a timeline item plus the review threads started in it. Replies
++	// are only reachable through reviewThreads: GitHub leaves reply-only reviews
++	// out of timelineItems.
++	type commentGroup struct {
++		threads [][]models.GithubComment
++		latest  time.Time
 +	}
-+
-+	groups := [][]models.GithubComment{}
++	groups := []*commentGroup{}
++	reviewGroups := map[string]*commentGroup{}
 +	for _, item := range pr.TimelineItems.Nodes {
-+		group := []models.GithubComment{}
++		g := &commentGroup{latest: parseCreatedAt(item.CreatedAt)}
++		groups = append(groups, g)
 +		switch item.Typename {
 +		case "IssueComment":
-+			c := models.GithubComment{
++			g.threads = append(g.threads, []models.GithubComment{{
 +				Author:    authorLogin(item.Author),
 +				Body:      item.Body,
-+				CreatedAt: parseCreatedAt(item.CreatedAt),
-+			}
-+			c.Hidden = hiddenReason(item.IsMinimized, item.MinimizedReason)
-+			group = append(group, c)
++				CreatedAt: g.latest,
++				Hidden:    hiddenReason(item.IsMinimized, item.MinimizedReason),
++			}})
 +		case "PullRequestReview":
++			reviewGroups[item.ID] = g
 +			if item.Body != "" || item.State != "COMMENTED" {
-+				c := models.GithubComment{
++				g.threads = append(g.threads, []models.GithubComment{{
 +					Author:      authorLogin(item.Author),
 +					Body:        item.Body,
 +					ReviewState: item.State,
-+					CreatedAt:   parseCreatedAt(item.CreatedAt),
-+				}
-+				c.Hidden = hiddenReason(item.IsMinimized, item.MinimizedReason)
-+				group = append(group, c)
++					CreatedAt:   g.latest,
++					Hidden:      hiddenReason(item.IsMinimized, item.MinimizedReason),
++				}})
 +			}
-+			for _, c := range item.Comments.Nodes {
-+				if tid, ok := resolvedThreadMap[c.ID]; ok {
-+					if c.ID == tid.firstID {
-+						group = append(group, models.GithubComment{
-+							Author:     authorLogin(c.Author),
-+							Body:       c.Body,
-+							Path:       c.Path,
-+							CreatedAt:  parseCreatedAt(c.CreatedAt),
-+							Resolved:   true,
-+							ThreadSize: tid.size,
-+							Hidden:     hiddenReason(c.IsMinimized, c.MinimizedReason),
-+						})
-+					}
-+					// skip non-first comments in resolved threads
-+				} else {
-+					group = append(group, models.GithubComment{
-+						Author:    authorLogin(c.Author),
-+						Body:      c.Body,
-+						Path:      c.Path,
-+						CreatedAt: parseCreatedAt(c.CreatedAt),
-+						Hidden:    hiddenReason(c.IsMinimized, c.MinimizedReason),
-+					})
-+				}
-+			}
-+		}
-+		if len(group) > 0 {
-+			groups = append(groups, group)
 +		}
 +	}
-+	comments := lo.Flatten(lo.Reverse(groups))
++
++	for _, rt := range pr.ReviewThreads.Nodes {
++		if len(rt.Comments.Nodes) == 0 {
++			continue
++		}
++		thread := make([]models.GithubComment, 0, len(rt.Comments.Nodes))
++		for _, c := range rt.Comments.Nodes {
++			thread = append(thread, models.GithubComment{
++				Author:    authorLogin(c.Author),
++				Body:      c.Body,
++				Path:      c.Path,
++				CreatedAt: parseCreatedAt(c.CreatedAt),
++				Hidden:    hiddenReason(c.IsMinimized, c.MinimizedReason),
++			})
++		}
++		latest := lo.MaxBy(thread, func(a, b models.GithubComment) bool { return a.CreatedAt.After(b.CreatedAt) }).CreatedAt
++		if rt.IsResolved {
++			first := thread[0]
++			first.Resolved = true
++			first.ThreadSize = len(thread)
++			thread = []models.GithubComment{first}
++		}
++
++		var g *commentGroup
++		if review := rt.Comments.Nodes[0].PullRequestReview; review != nil {
++			g = reviewGroups[review.ID]
++		}
++		if g == nil {
++			g = &commentGroup{}
++			groups = append(groups, g)
++		}
++		g.threads = append(g.threads, thread)
++		if latest.After(g.latest) {
++			g.latest = latest
++		}
++	}
++
++	// Newest activity first, so a new reply brings its thread to the top.
++	sort.SliceStable(groups, func(i, j int) bool { return groups[i].latest.After(groups[j].latest) })
++	threads := lo.FlatMap(groups, func(g *commentGroup, _ int) [][]models.GithubComment { return g.threads })
 +
 +	return &models.GithubPullRequestDetails{
 +		NodeID:         pr.ID,
@@ -836,7 +832,7 @@ index 000000000..3b9fd5ca7
 +		Reviewers:      reviewers,
 +		ChecksState:    checksState,
 +		Checks:         checks,
-+		Comments:       comments,
++		Threads:        threads,
 +	}, nil
 +}
 +
@@ -890,15 +886,17 @@ index 000000000..3b9fd5ca7
 +}
 diff --git a/pkg/commands/git_commands/github_pull_requests_test.go b/pkg/commands/git_commands/github_pull_requests_test.go
 new file mode 100644
-index 000000000..ac2573dbe
+index 000000000..850fc6c1d
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests_test.go
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,127 @@
 +package git_commands
 +
 +import (
 +	"testing"
 +
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/samber/lo"
 +	"github.com/stretchr/testify/assert"
 +)
 +
@@ -927,18 +925,26 @@ index 000000000..ac2573dbe
 +            },
 +            {
 +              "__typename": "PullRequestReview",
++              "id": "r1",
 +              "author": {"login": "bob"},
 +              "state": "APPROVED",
 +              "body": "lgtm",
-+              "createdAt": "2026-01-02T00:00:00Z",
++              "createdAt": "2026-01-02T00:00:00Z"
++            }
++          ]
++        },
++        "reviewThreads": {
++          "nodes": [
++            {
++              "isResolved": false,
 +              "comments": {
 +                "nodes": [
 +                  {
-+                    "id": "c1",
 +                    "author": {"login": "bob"},
 +                    "body": "inline",
 +                    "path": "f.go",
-+                    "createdAt": "2026-01-02T00:00:00Z"
++                    "createdAt": "2026-01-02T00:00:00Z",
++                    "pullRequestReview": {"id": "r1"}
 +                  }
 +                ]
 +              }
@@ -953,11 +959,63 @@ index 000000000..ac2573dbe
 +	d, err := parsePullRequestDetails([]byte(body))
 +	assert.NoError(t, err)
 +
-+	bodies := []string{}
-+	for _, c := range d.Comments {
-+		bodies = append(bodies, c.Body)
-+	}
-+	assert.Equal(t, []string{"lgtm", "inline", "first"}, bodies)
++	bodies := lo.Map(d.Threads, func(thread []models.GithubComment, _ int) []string {
++		return lo.Map(thread, func(c models.GithubComment, _ int) string { return c.Body })
++	})
++	assert.Equal(t, [][]string{{"lgtm"}, {"inline"}, {"first"}}, bodies)
++}
++
++func TestParsePullRequestDetailsThreadReplies(t *testing.T) {
++	// The replies' reviews (r2, r3) are not in timelineItems, as on GitHub.
++	body := `{
++  "data": {
++    "repository": {
++      "pullRequest": {
++        "id": "PR_1",
++        "number": 1,
++        "state": "OPEN",
++        "timelineItems": {
++          "nodes": [
++            {"__typename": "PullRequestReview", "id": "r1", "author": {"login": "bob"}, "state": "COMMENTED", "body": "", "createdAt": "2026-01-01T00:00:00Z"},
++            {"__typename": "IssueComment", "author": {"login": "alice"}, "body": "later", "createdAt": "2026-01-02T00:00:00Z"}
++          ]
++        },
++        "reviewThreads": {
++          "nodes": [
++            {
++              "isResolved": false,
++              "comments": {
++                "nodes": [
++                  {"author": {"login": "bob"}, "body": "question", "path": "f.go", "createdAt": "2026-01-01T00:00:00Z", "pullRequestReview": {"id": "r1"}},
++                  {"author": {"login": "alice"}, "body": "answer", "path": "f.go", "createdAt": "2026-01-03T00:00:00Z", "pullRequestReview": {"id": "r2"}}
++                ]
++              }
++            },
++            {
++              "isResolved": true,
++              "comments": {
++                "nodes": [
++                  {"author": {"login": "carol"}, "body": "nit", "path": "g.go", "createdAt": "2025-12-30T00:00:00Z", "pullRequestReview": {"id": "r0"}},
++                  {"author": {"login": "alice"}, "body": "fixed", "path": "g.go", "createdAt": "2025-12-31T00:00:00Z", "pullRequestReview": {"id": "r3"}}
++                ]
++              }
++            }
++          ]
++        }
++      }
++    }
++  }
++}`
++
++	d, err := parsePullRequestDetails([]byte(body))
++	assert.NoError(t, err)
++
++	bodies := lo.Map(d.Threads, func(thread []models.GithubComment, _ int) []string {
++		return lo.Map(thread, func(c models.GithubComment, _ int) string { return c.Body })
++	})
++	assert.Equal(t, [][]string{{"question", "answer"}, {"later"}, {"nit"}}, bodies)
++	assert.True(t, d.Threads[2][0].Resolved)
++	assert.Equal(t, 2, d.Threads[2][0].ThreadSize)
 +}
 diff --git a/pkg/commands/models/github.go b/pkg/commands/models/github.go
 index da7bd79db..9c0d1267c 100644
@@ -976,10 +1034,10 @@ index da7bd79db..9c0d1267c 100644
  func (pr *GithubPullRequest) UserName() string {
 diff --git a/pkg/commands/models/github_pull_request.go b/pkg/commands/models/github_pull_request.go
 new file mode 100644
-index 000000000..c825a68d9
+index 000000000..e660c3dd3
 --- /dev/null
 +++ b/pkg/commands/models/github_pull_request.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,77 @@
 +package models
 +
 +import (
@@ -1033,7 +1091,8 @@ index 000000000..c825a68d9
 +	Reviewers      []GithubReviewer `json:"reviewers"`
 +	ChecksState    string           `json:"checksState"`
 +	Checks         []GithubCheck    `json:"checks"`
-+	Comments       []GithubComment  `json:"comments"`
++	// A thread is one comment, or an inline comment with its replies
++	Threads [][]GithubComment `json:"threads"`
 +}
 +
 +type GithubReviewer struct {
@@ -1718,10 +1777,10 @@ index 000000000..570cddf08
 +}
 diff --git a/pkg/gui/controllers/pull_requests_controller.go b/pkg/gui/controllers/pull_requests_controller.go
 new file mode 100644
-index 000000000..bb19291e8
+index 000000000..54c7f09c8
 --- /dev/null
 +++ b/pkg/gui/controllers/pull_requests_controller.go
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,590 @@
 +package controllers
 +
 +import (
@@ -1937,7 +1996,8 @@ index 000000000..bb19291e8
 +	if _, err := exec.LookPath("leaf"); err != nil {
 +		return ""
 +	}
-+	args := []string{"leaf", "--inline", "ansi:" + strconv.Itoa(max(width, 40))}
++	// 4 columns stay free for IndentPullRequestReplies
++	args := []string{"leaf", "--inline", "ansi:" + strconv.Itoa(max(width-4, 40))}
 +	if theme := self.c.UserConfig().Git.PullRequests.Style; theme != "" {
 +		args = append(args, "--theme", theme)
 +	}
@@ -1945,7 +2005,7 @@ index 000000000..bb19291e8
 +	if err != nil {
 +		return ""
 +	}
-+	return out
++	return presentation.IndentPullRequestReplies(out)
 +}
 +
 +func (self *PullRequestsController) loadDetails(number int) {
@@ -2383,10 +2443,10 @@ index af292b380..a524a5637 100644
  )
 diff --git a/pkg/gui/presentation/pull_requests.go b/pkg/gui/presentation/pull_requests.go
 new file mode 100644
-index 000000000..531137a5b
+index 000000000..a065e0cc7
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests.go
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,417 @@
 +package presentation
 +
 +import (
@@ -2400,6 +2460,7 @@ index 000000000..531137a5b
 +	"github.com/jesseduffield/lazygit/pkg/gui/presentation/icons"
 +	"github.com/jesseduffield/lazygit/pkg/gui/style"
 +	"github.com/jesseduffield/lazygit/pkg/theme"
++	"github.com/jesseduffield/lazygit/pkg/utils"
 +	"github.com/samber/lo"
 +)
 +
@@ -2589,6 +2650,38 @@ index 000000000..531137a5b
 +	return b.String()
 +}
 +
++// A heading, so leaf draws it in the comment headings' color and it stands
++// apart from a --- inside a comment.
++func commentCount(d *models.GithubPullRequestDetails) int {
++	return lo.SumBy(d.Threads, func(thread []models.GithubComment) int { return len(thread) })
++}
++
++// IndentPullRequestReplies indents each reply in leaf's output, from its "↳ 💬"
++// heading to the next comment heading or separator. Markdown has no indent
++// that keeps a reply's own formatting.
++func IndentPullRequestReplies(rendered string) string {
++	lines := strings.Split(rendered, "\n")
++	inReply := false
++	for i, l := range lines {
++		plain := strings.TrimSpace(utils.Decolorise(l))
++		switch {
++		case strings.HasPrefix(plain, "↳ 💬"):
++			inReply = true
++			continue
++		case strings.HasPrefix(plain, "💬"), plain == commentRule:
++			inReply = false
++		}
++		if inReply && plain != "" {
++			lines[i] = "    " + l
++		}
++	}
++	return strings.Join(lines, "\n")
++}
++
++var commentRule = strings.Repeat("─", 40)
++
++var commentSeparator = "\n\n### " + commentRule + "\n\n"
++
 +func FormatPullRequestDetailsMarkdown(d *models.GithubPullRequestDetails, unfold bool) string {
 +	sections := []string{
 +		fmt.Sprintf("# #%d %s", d.Number, d.Title),
@@ -2636,40 +2729,50 @@ index 000000000..531137a5b
 +	}
 +	sections = append(sections, description)
 +
-+	comments := fmt.Sprintf("## Comments (%d)", len(d.Comments))
-+	if len(d.Comments) == 0 {
++	comments := fmt.Sprintf("## Comments (%d)", commentCount(d))
++	if len(d.Threads) == 0 {
 +		comments += "\n\n_No comments_"
 +	} else {
-+		blocks := make([]string, 0, len(d.Comments))
-+		for _, c := range d.Comments {
-+			heading := fmt.Sprintf("### @%s · %s", c.Author, c.CreatedAt.Format("2006-01-02 15:04"))
-+			if c.ReviewState != "" {
-+				heading += " · " + mdStatus(c.ReviewState)
-+			}
-+			if c.Path != "" {
-+				heading += " · `" + c.Path + "`"
-+			}
-+			if c.Resolved {
-+				commentsCount := fmt.Sprintf("%d comments", c.ThreadSize)
-+				if c.ThreadSize == 1 {
-+					commentsCount = "1 comment"
++		sections := make([]string, 0, len(d.Threads))
++		for _, thread := range d.Threads {
++			blocks := make([]string, 0, len(thread))
++			for j, c := range thread {
++				// 💬 tells it apart from a ### heading inside a comment
++				marker := "💬"
++				if j > 0 {
++					marker = "\u00a0\u00a0↳ 💬"
 +				}
-+				blocks = append(blocks, heading+" · ✔ Resolved ("+commentsCount+")")
-+			} else if c.Hidden != "" && !unfold {
-+				blocks = append(blocks, heading+" · Hidden: "+c.Hidden)
-+			} else {
-+				if c.Hidden != "" {
-+					heading += " · Hidden: " + c.Hidden
++				heading := fmt.Sprintf("### %s @%s · %s", marker, c.Author, c.CreatedAt.Format("2006-01-02 15:04"))
++				if c.ReviewState != "" {
++					heading += " · " + mdStatus(c.ReviewState)
 +				}
-+				cBody := strings.ReplaceAll(c.Body, "\r\n", "\n")
-+				if cBody == "" {
-+					cBody = "_No text_"
++				if c.Path != "" {
++					heading += " · `" + c.Path + "`"
 +				}
-+				blocks = append(blocks, heading+"\n\n"+cBody)
++				if c.Resolved {
++					commentsCount := fmt.Sprintf("%d comments", c.ThreadSize)
++					if c.ThreadSize == 1 {
++						commentsCount = "1 comment"
++					}
++					blocks = append(blocks, heading+" · ✔ Resolved ("+commentsCount+")")
++				} else if c.Hidden != "" && !unfold {
++					blocks = append(blocks, heading+" · Hidden: "+c.Hidden)
++				} else {
++					if c.Hidden != "" {
++						heading += " · Hidden: " + c.Hidden
++					}
++					cBody := strings.ReplaceAll(c.Body, "\r\n", "\n")
++					if cBody == "" {
++						cBody = "_No text_"
++					}
++					blocks = append(blocks, heading+"\n\n"+cBody)
++				}
 +			}
++			sections = append(sections, strings.Join(blocks, "\n\n"))
 +		}
-+		comments += "\n\n" + strings.Join(blocks, "\n\n---\n\n")
++		comments += "\n\n" + strings.Join(sections, commentSeparator)
 +	}
++
 +	sections = append(sections, comments)
 +
 +	return strings.Join(sections, "\n\n")
@@ -2718,12 +2821,19 @@ index 000000000..531137a5b
 +	}
 +	lines = append(lines, "")
 +
-+	lines = append(lines, fmt.Sprintf("Comments (%d):", len(d.Comments)))
-+	if len(d.Comments) == 0 {
++	lines = append(lines, fmt.Sprintf("Comments (%d):", commentCount(d)))
++	if len(d.Threads) == 0 {
 +		lines = append(lines, "  none")
-+	} else {
-+		for i, c := range d.Comments {
-+			header := "  " + style.FgCyan.Sprint(c.Author) + " · " + c.CreatedAt.Format("2006-01-02 15:04")
++	}
++	for i, thread := range d.Threads {
++		if i > 0 {
++			lines = append(lines, "", "  "+style.FgCyan.Sprint(strings.Repeat("─", 40)), "")
++		}
++		for j, c := range thread {
++			if j > 0 {
++				lines = append(lines, "")
++			}
++			header := lo.Ternary(j > 0, "    ↳ ", "  ") + style.FgCyan.Sprint(c.Author) + " · " + c.CreatedAt.Format("2006-01-02 15:04")
 +			if c.ReviewState != "" {
 +				header += " · " + prStatusColor(c.ReviewState).Sprint(c.ReviewState)
 +			}
@@ -2746,12 +2856,9 @@ index 000000000..531137a5b
 +				cBody := strings.ReplaceAll(c.Body, "\r\n", "\n")
 +				if cBody != "" {
 +					for _, l := range strings.Split(cBody, "\n") {
-+						lines = append(lines, "    "+l)
++						lines = append(lines, lo.Ternary(j > 0, "        ", "    ")+l)
 +					}
 +				}
-+			}
-+			if i < len(d.Comments)-1 {
-+				lines = append(lines, "")
 +			}
 +		}
 +	}
@@ -2759,15 +2866,17 @@ index 000000000..531137a5b
 +}
 diff --git a/pkg/gui/presentation/pull_requests_test.go b/pkg/gui/presentation/pull_requests_test.go
 new file mode 100644
-index 000000000..2e031744e
+index 000000000..c537ee888
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests_test.go
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,75 @@
 +package presentation
 +
 +import (
++	"strings"
 +	"testing"
 +
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
 +	"github.com/stretchr/testify/assert"
 +)
 +
@@ -2804,6 +2913,37 @@ index 000000000..2e031744e
 +			}
 +		})
 +	}
++}
++
++func TestFormatPullRequestDetailsMarkdownSeparatesComments(t *testing.T) {
++	d := &models.GithubPullRequestDetails{Threads: [][]models.GithubComment{
++		{{Author: "bob", Path: "f.go", Body: "above\n\n---\n\nbelow"}, {Author: "alice", Path: "f.go", Body: "reply"}},
++		{{Author: "carol", Body: "lgtm"}},
++	}}
++
++	out := FormatPullRequestDetailsMarkdown(d, false)
++	sections := strings.Split(out[strings.Index(out, "## Comments (3)"):], commentSeparator)
++	assert.Len(t, sections, 2)
++	assert.Contains(t, sections[0], "above\n\n---\n\nbelow")
++	assert.Contains(t, sections[0], "↳ 💬 @alice")
++	assert.Contains(t, sections[0], "\n\nreply")
++	assert.Contains(t, sections[1], "lgtm")
++}
++
++func TestIndentPullRequestReplies(t *testing.T) {
++	in := strings.Join([]string{
++		"💬 @bob", "why?", "",
++		"  ↳ 💬 @alice", "because", "", "- item",
++		commentRule,
++		"💬 @carol", "lgtm",
++	}, "\n")
++	want := strings.Join([]string{
++		"💬 @bob", "why?", "",
++		"  ↳ 💬 @alice", "    because", "", "    - item",
++		commentRule,
++		"💬 @carol", "lgtm",
++	}, "\n")
++	assert.Equal(t, want, IndentPullRequestReplies(in))
 +}
 diff --git a/pkg/gui/pull_requests.go b/pkg/gui/pull_requests.go
 new file mode 100644
