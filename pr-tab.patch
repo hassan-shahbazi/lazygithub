@@ -1,9 +1,9 @@
 diff --git a/pkg/commands/git_commands/github_pull_requests.go b/pkg/commands/git_commands/github_pull_requests.go
 new file mode 100644
-index 000000000..44d30b71e
+index 000000000..b49cbe8b8
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests.go
-@@ -0,0 +1,880 @@
+@@ -0,0 +1,896 @@
 +package git_commands
 +
 +import (
@@ -85,6 +85,7 @@ index 000000000..44d30b71e
 +	addReviewMutation        = `mutation($pullRequestId: ID!, $event: PullRequestReviewEvent!, $body: String) { addPullRequestReview(input: {pullRequestId: $pullRequestId, event: $event, body: $body}) { pullRequestReview { id } } }`
 +	mergeMethodsQuery        = `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod } }`
 +	mergePullRequestMutation = `mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) { mergePullRequest(input: {pullRequestId: $pullRequestId, mergeMethod: $mergeMethod}) { clientMutationId } }`
++	updateBranchMutation     = `mutation($pullRequestId: ID!, $updateMethod: PullRequestBranchUpdateMethod!) { updatePullRequestBranch(input: {pullRequestId: $pullRequestId, updateMethod: $updateMethod}) { clientMutationId } }`
 +)
 +
 +const openPullRequestsQuery = `query($q: String!) {
@@ -468,6 +469,15 @@ index 000000000..44d30b71e
 +	return parseMergeMethods(body)
 +}
 +
++// UpdatePullRequestBranch brings the base branch into the head branch. method is "MERGE" or "REBASE".
++func (self *GitHubCommands) UpdatePullRequestBranch(repo *hosting_service.ServiceInfo, nodeID string, method string, token string) error {
++	resp, err := self.postGraphQL(repo.WebDomain, updateBranchMutation, map[string]string{"pullRequestId": nodeID, "updateMethod": method}, token)
++	if err != nil {
++		return err
++	}
++	return parseMutationResponse(resp)
++}
++
 +// MergePullRequest merges a pull request using the given method.
 +func (self *GitHubCommands) MergePullRequest(repo *hosting_service.ServiceInfo, nodeID string, method string, token string) error {
 +	resp, err := self.postGraphQL(repo.WebDomain, mergePullRequestMutation, map[string]string{"pullRequestId": nodeID, "mergeMethod": method}, token)
@@ -488,6 +498,8 @@ index 000000000..44d30b71e
 +      state
 +      isDraft
 +      url
++      baseRefName
++      viewerCanUpdateBranch
 +      author {
 +        login
 +      }
@@ -574,16 +586,18 @@ index 000000000..44d30b71e
 +	Data struct {
 +		Repository struct {
 +			PullRequest *struct {
-+				ID             string                        `json:"id"`
-+				Number         int                           `json:"number"`
-+				Title          string                        `json:"title"`
-+				Body           string                        `json:"body"`
-+				State          string                        `json:"state"`
-+				IsDraft        bool                          `json:"isDraft"`
-+				Url            string                        `json:"url"`
-+				Author         *models.GithubRepositoryOwner `json:"author"`
-+				ReviewDecision string                        `json:"reviewDecision"`
-+				ReviewRequests struct {
++				ID                    string                        `json:"id"`
++				Number                int                           `json:"number"`
++				Title                 string                        `json:"title"`
++				Body                  string                        `json:"body"`
++				State                 string                        `json:"state"`
++				IsDraft               bool                          `json:"isDraft"`
++				Url                   string                        `json:"url"`
++				BaseRefName           string                        `json:"baseRefName"`
++				ViewerCanUpdateBranch bool                          `json:"viewerCanUpdateBranch"`
++				Author                *models.GithubRepositoryOwner `json:"author"`
++				ReviewDecision        string                        `json:"reviewDecision"`
++				ReviewRequests        struct {
 +					Nodes []struct {
 +						RequestedReviewer *struct {
 +							Typename string `json:"__typename"`
@@ -821,18 +835,20 @@ index 000000000..44d30b71e
 +	threads := lo.FlatMap(groups, func(g *commentGroup, _ int) [][]models.GithubComment { return g.threads })
 +
 +	return &models.GithubPullRequestDetails{
-+		NodeID:         pr.ID,
-+		Number:         pr.Number,
-+		Title:          pr.Title,
-+		Body:           pr.Body,
-+		Url:            pr.Url,
-+		Author:         authorLogin(pr.Author),
-+		State:          state,
-+		ReviewDecision: pr.ReviewDecision,
-+		Reviewers:      reviewers,
-+		ChecksState:    checksState,
-+		Checks:         checks,
-+		Threads:        threads,
++		NodeID:          pr.ID,
++		Number:          pr.Number,
++		Title:           pr.Title,
++		Body:            pr.Body,
++		Url:             pr.Url,
++		BaseRefName:     pr.BaseRefName,
++		CanUpdateBranch: pr.ViewerCanUpdateBranch,
++		Author:          authorLogin(pr.Author),
++		State:           state,
++		ReviewDecision:  pr.ReviewDecision,
++		Reviewers:       reviewers,
++		ChecksState:     checksState,
++		Checks:          checks,
++		Threads:         threads,
 +	}, nil
 +}
 +
@@ -886,10 +902,10 @@ index 000000000..44d30b71e
 +}
 diff --git a/pkg/commands/git_commands/github_pull_requests_test.go b/pkg/commands/git_commands/github_pull_requests_test.go
 new file mode 100644
-index 000000000..850fc6c1d
+index 000000000..821163c9f
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests_test.go
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,131 @@
 +package git_commands
 +
 +import (
@@ -912,6 +928,8 @@ index 000000000..850fc6c1d
 +        "state": "OPEN",
 +        "isDraft": false,
 +        "url": "https://github.com/o/r/pull/1",
++        "baseRefName": "main",
++        "viewerCanUpdateBranch": true,
 +        "author": {"login": "alice"},
 +        "reviewDecision": "",
 +        "timelineItems": {
@@ -963,6 +981,8 @@ index 000000000..850fc6c1d
 +		return lo.Map(thread, func(c models.GithubComment, _ int) string { return c.Body })
 +	})
 +	assert.Equal(t, [][]string{{"lgtm"}, {"inline"}, {"first"}}, bodies)
++	assert.Equal(t, "main", d.BaseRefName)
++	assert.True(t, d.CanUpdateBranch)
 +}
 +
 +func TestParsePullRequestDetailsThreadReplies(t *testing.T) {
@@ -1034,10 +1054,10 @@ index da7bd79db..9c0d1267c 100644
  func (pr *GithubPullRequest) UserName() string {
 diff --git a/pkg/commands/models/github_pull_request.go b/pkg/commands/models/github_pull_request.go
 new file mode 100644
-index 000000000..e660c3dd3
+index 000000000..95c1a38e3
 --- /dev/null
 +++ b/pkg/commands/models/github_pull_request.go
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,79 @@
 +package models
 +
 +import (
@@ -1080,17 +1100,19 @@ index 000000000..e660c3dd3
 +}
 +
 +type GithubPullRequestDetails struct {
-+	NodeID         string           `json:"nodeId"`
-+	Number         int              `json:"number"`
-+	Title          string           `json:"title"`
-+	Body           string           `json:"body"`
-+	Url            string           `json:"url"`
-+	Author         string           `json:"author"`
-+	State          string           `json:"state"`
-+	ReviewDecision string           `json:"reviewDecision"`
-+	Reviewers      []GithubReviewer `json:"reviewers"`
-+	ChecksState    string           `json:"checksState"`
-+	Checks         []GithubCheck    `json:"checks"`
++	NodeID          string           `json:"nodeId"`
++	Number          int              `json:"number"`
++	Title           string           `json:"title"`
++	Body            string           `json:"body"`
++	Url             string           `json:"url"`
++	BaseRefName     string           `json:"baseRefName"`
++	CanUpdateBranch bool             `json:"canUpdateBranch"`
++	Author          string           `json:"author"`
++	State           string           `json:"state"`
++	ReviewDecision  string           `json:"reviewDecision"`
++	Reviewers       []GithubReviewer `json:"reviewers"`
++	ChecksState     string           `json:"checksState"`
++	Checks          []GithubCheck    `json:"checks"`
 +	// A thread is one comment, or an inline comment with its replies
 +	Threads [][]GithubComment `json:"threads"`
 +}
@@ -1385,10 +1407,10 @@ index 4b3d1c429..9abe0ea8c 100644
  					return nil
 diff --git a/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
 new file mode 100644
-index 000000000..19641fe9c
+index 000000000..f62c78166
 --- /dev/null
 +++ b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,214 @@
 +package helpers
 +
 +import (
@@ -1580,6 +1602,14 @@ index 000000000..19641fe9c
 +		return err
 +	}
 +	return self.c.Git().GitHub.MergePullRequest(&baseInfo.serviceInfo, nodeID, method, baseInfo.authToken)
++}
++
++func (self *RefreshHelper) UpdatePullRequestBranch(nodeID string, method string) error {
++	baseInfo, err := self.requireGithubBase()
++	if err != nil {
++		return err
++	}
++	return self.c.Git().GitHub.UpdatePullRequestBranch(&baseInfo.serviceInfo, nodeID, method, baseInfo.authToken)
 +}
 +
 +func (self *RefreshHelper) SubmitPullRequestReview(nodeID string, event string, body string) error {
@@ -1777,10 +1807,10 @@ index 000000000..570cddf08
 +}
 diff --git a/pkg/gui/controllers/pull_requests_controller.go b/pkg/gui/controllers/pull_requests_controller.go
 new file mode 100644
-index 000000000..54c7f09c8
+index 000000000..63595e88a
 --- /dev/null
 +++ b/pkg/gui/controllers/pull_requests_controller.go
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,639 @@
 +package controllers
 +
 +import (
@@ -1912,6 +1942,13 @@ index 000000000..54c7f09c8
 +			Handler:           self.withItem(self.merge),
 +			GetDisabledReason: self.require(self.singleItemSelected(self.canMerge)),
 +			Description:       self.c.Tr.MergePullRequest,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys:              opts.GetKeys(opts.Config.Branches.SetUpstream),
++			Handler:           self.withItem(self.updateBranch),
++			GetDisabledReason: self.require(self.singleItemSelected(self.canUpdateBranch)),
++			Description:       self.c.Tr.UpdatePullRequestBranch,
 +			DisplayOnScreen:   true,
 +		},
 +		{
@@ -2257,6 +2294,48 @@ index 000000000..54c7f09c8
 +	})
 +}
 +
++func (self *PullRequestsController) canUpdateBranch(pr *models.GithubPullRequest) *types.DisabledReason {
++	if reason := self.detailsLoaded(pr); reason != nil {
++		return reason
++	}
++	if !self.c.Model().PullRequestDetails[pr.Number].CanUpdateBranch {
++		return &types.DisabledReason{Text: self.c.Tr.PullRequestBranchUpToDate}
++	}
++	return nil
++}
++
++func (self *PullRequestsController) updateBranch(pr *models.GithubPullRequest) error {
++	methods := []struct{ method, label string }{
++		{"MERGE", self.c.Tr.UpdateBranchMergeMethod},
++		{"REBASE", self.c.Tr.UpdateBranchRebaseMethod},
++	}
++	items := lo.Map(methods, func(m struct{ method, label string }, _ int) *types.MenuItem {
++		return &types.MenuItem{
++			Label: m.label,
++			OnPress: func() error {
++				self.c.Confirm(types.ConfirmOpts{
++					Title:  self.c.Tr.UpdatePullRequestBranch,
++					Prompt: fmt.Sprintf(self.c.Tr.ConfirmUpdatePullRequestBranch, pr.Number, m.label),
++					HandleConfirm: func() error {
++						return self.c.WithWaitingStatus(self.c.Tr.UpdatingPullRequestBranch, func(gocui.Task) error {
++							if err := self.c.Helpers().Refresh.UpdatePullRequestBranch(pr.NodeID, m.method); err != nil {
++								return err
++							}
++							self.afterMutation(pr, self.c.Tr.PullRequestBranchUpdated)
++							return nil
++						})
++					},
++				})
++				return nil
++			},
++		}
++	})
++	return self.c.Menu(types.CreateMenuOptions{
++		Title: self.c.Tr.UpdatePullRequestBranch,
++		Items: items,
++	})
++}
++
 +func (self *PullRequestsController) viewCommits(pr *models.GithubPullRequest) error {
 +	remote, _, err := self.c.Helpers().Refresh.GithubBase()
 +	if err != nil {
@@ -2443,10 +2522,10 @@ index af292b380..a524a5637 100644
  )
 diff --git a/pkg/gui/presentation/pull_requests.go b/pkg/gui/presentation/pull_requests.go
 new file mode 100644
-index 000000000..a065e0cc7
+index 000000000..bb0105c80
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests.go
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,423 @@
 +package presentation
 +
 +import (
@@ -2687,6 +2766,9 @@ index 000000000..a065e0cc7
 +		fmt.Sprintf("# #%d %s", d.Number, d.Title),
 +		fmt.Sprintf("**State:** %s · **Author:** @%s\n%s", d.State, d.Author, d.Url),
 +	}
++	if d.CanUpdateBranch {
++		sections = append(sections, fmt.Sprintf("**⚠ Behind `%s`, can be updated**", d.BaseRefName))
++	}
 +
 +	review := "NONE"
 +	if d.ReviewDecision != "" {
@@ -2784,6 +2866,9 @@ index 000000000..a065e0cc7
 +		"State: " + WithPrColor(d.State, d.State, false) + "   " + style.FgCyan.Sprint("Author: "+d.Author),
 +		"URL: " + d.Url,
 +		"",
++	}
++	if d.CanUpdateBranch {
++		lines = append(lines, style.FgYellow.Sprint("Behind "+d.BaseRefName+", can be updated"), "")
 +	}
 +
 +	review := "NONE"
@@ -3048,10 +3133,10 @@ index b71d084a6..3019051c4 100644
  }
 diff --git a/pkg/i18n/english_pull_requests.go b/pkg/i18n/english_pull_requests.go
 new file mode 100644
-index 000000000..84452acfa
+index 000000000..d859792fd
 --- /dev/null
 +++ b/pkg/i18n/english_pull_requests.go
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,103 @@
 +package i18n
 +
 +type PullRequestTranslations struct {
@@ -3095,6 +3180,13 @@ index 000000000..84452acfa
 +	PullRequestMerged                 string
 +	PullRequestNotOpen                string
 +	TogglePullRequestFolds            string
++	UpdatePullRequestBranch           string
++	UpdateBranchMergeMethod           string
++	UpdateBranchRebaseMethod          string
++	ConfirmUpdatePullRequestBranch    string
++	UpdatingPullRequestBranch         string
++	PullRequestBranchUpdated          string
++	PullRequestBranchUpToDate         string
 +}
 +
 +func englishPullRequestTranslations() PullRequestTranslations {
@@ -3139,5 +3231,12 @@ index 000000000..84452acfa
 +		PullRequestMerged:                 "Pull request merged",
 +		PullRequestNotOpen:                "Only open pull requests can be merged",
 +		TogglePullRequestFolds:            "Fold/unfold hidden comments and sections",
++		UpdatePullRequestBranch:           "Update branch with base",
++		UpdateBranchMergeMethod:           "Update with merge commit",
++		UpdateBranchRebaseMethod:          "Update with rebase",
++		ConfirmUpdatePullRequestBranch:    "Update pull request #%d (%s)?",
++		UpdatingPullRequestBranch:         "Updating pull request branch",
++		PullRequestBranchUpdated:          "Pull request branch updated",
++		PullRequestBranchUpToDate:         "Branch is up to date with its base, or you cannot update it",
 +	}
 +}

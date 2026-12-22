@@ -66,6 +66,7 @@ Pull requests tab:
 | `C` | `files.commitChangesWithEditor` | Add a comment in the editor |
 | `a` | `files.toggleStagedAll` | Review: approve or request changes |
 | `m` | `universal.createRebaseOptionsMenu` | Merge, with the methods the repository allows |
+| `u` | `branches.setUpstream` | Update the branch with its base, by merge or rebase. The details show when the branch is behind |
 | `o` | `branches.createPullRequest` | Open in the browser, after a confirmation |
 | `G` | `branches.openPullRequestInBrowser` | Open in the browser |
 | `<c-y>` | `branches.copyPullRequestURL` | Copy the pull request URL |
