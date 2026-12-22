@@ -1334,54 +1334,20 @@ index 04d035388..cce7b58da 100644
  		Suggestions:     NewSuggestionsContext(c),
  		Normal:          NewMainContext(c.Views().Main, "main", NORMAL_MAIN_CONTEXT_KEY, c),
 diff --git a/pkg/gui/controllers.go b/pkg/gui/controllers.go
-index 39d03ef9d..e92818234 100644
+index 39d03ef9d..62ff34509 100644
 --- a/pkg/gui/controllers.go
 +++ b/pkg/gui/controllers.go
-@@ -161,6 +161,7 @@ func (gui *Gui) resetHelpersAndControllers() {
- 	menuController := controllers.NewMenuController(common, menuListController)
- 	localCommitsController := controllers.NewLocalCommitsController(common, syncController.HandlePull)
- 	tagsController := controllers.NewTagsController(common)
-+	pullRequestsController := controllers.NewPullRequestsController(common)
- 	filesController := controllers.NewFilesController(
- 		common,
- 	)
-@@ -210,6 +211,7 @@ func (gui *Gui) resetHelpersAndControllers() {
- 		gui.State.Contexts.Remotes,
- 		gui.State.Contexts.Worktrees,
- 		gui.State.Contexts.Tags,
-+		gui.State.Contexts.PullRequests,
- 		gui.State.Contexts.Branches,
- 		gui.State.Contexts.RemoteBranches,
- 		gui.State.Contexts.Files,
-@@ -250,6 +252,7 @@ func (gui *Gui) resetHelpersAndControllers() {
- 		gui.State.Contexts.Branches,
- 		gui.State.Contexts.RemoteBranches,
- 		gui.State.Contexts.Tags,
-+		gui.State.Contexts.PullRequests,
- 		gui.State.Contexts.LocalCommits,
- 		gui.State.Contexts.ReflogCommits,
- 		gui.State.Contexts.SubCommits,
-@@ -285,6 +288,7 @@ func (gui *Gui) resetHelpersAndControllers() {
- 	controllers.AttachControllers(gui.State.Contexts.Normal,
- 		mainViewController,
- 		verticalScrollControllerFactory.Create(gui.State.Contexts.Normal),
-+		controllers.NewPullRequestsMainViewController(common, pullRequestsController),
- 	)
- 
- 	controllers.AttachControllers(gui.State.Contexts.NormalSecondary,
-@@ -300,6 +304,10 @@ func (gui *Gui) resetHelpersAndControllers() {
+@@ -300,6 +300,8 @@ func (gui *Gui) resetHelpersAndControllers() {
  		tagsController,
  	)
  
-+	controllers.AttachControllers(gui.State.Contexts.PullRequests,
-+		pullRequestsController,
-+	)
++	gui.attachPullRequestsControllers(common)
 +
  	controllers.AttachControllers(gui.State.Contexts.Submodules,
  		submodulesController,
  	)
 diff --git a/pkg/gui/controllers/helpers/refresh_helper.go b/pkg/gui/controllers/helpers/refresh_helper.go
-index 4b3d1c429..9abe0ea8c 100644
+index 4b3d1c429..6175ddd52 100644
 --- a/pkg/gui/controllers/helpers/refresh_helper.go
 +++ b/pkg/gui/controllers/helpers/refresh_helper.go
 @@ -40,6 +40,8 @@ type RefreshHelper struct {
@@ -1393,16 +1359,15 @@ index 4b3d1c429..9abe0ea8c 100644
  	// Last observed refs+HEAD fingerprint, used by the background poller to
  	// decide whether a real refresh is needed. Written at the end of every
  	// refresh that re-read refs/commits, read by the poller.
-@@ -1754,6 +1756,8 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
+@@ -1754,6 +1756,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
  		self.onUIThreadUnlessRepoChanged(env, func() {
  			self.c.Model().PullRequests = nil
  			self.c.Model().PullRequestsMap = nil
-+			self.c.Model().OpenPullRequests = nil
-+			self.c.PostRefreshUpdate(self.c.Contexts().PullRequests)
++			self.clearOpenPullRequests()
  		})
  	}
  
-@@ -1774,6 +1778,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
+@@ -1774,6 +1777,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
  	}
  
  	self.setGithubPullRequests(baseInfo, branches, env)
@@ -1410,7 +1375,7 @@ index 4b3d1c429..9abe0ea8c 100644
  }
  
  type githubRemoteInfo struct {
-@@ -1853,6 +1858,7 @@ func (self *RefreshHelper) promptForBaseGithubRepo(githubRemotes []githubRemoteI
+@@ -1853,6 +1857,7 @@ func (self *RefreshHelper) promptForBaseGithubRepo(githubRemotes []githubRemoteI
  					if err := self.c.Git().GitHub.SetConfiguredBaseRemoteName(info.remote.Name); err != nil {
  						self.c.Log.Error(err)
  					}
@@ -2522,24 +2487,12 @@ index 000000000..d585ae65f
 +func (self *PullRequestsMainViewController) showingPullRequest() bool {
 +	return self.c.Context().CurrentSide() == self.c.Contexts().PullRequests
 +}
-diff --git a/pkg/gui/presentation/icons/git_icons.go b/pkg/gui/presentation/icons/git_icons.go
-index af292b380..a524a5637 100644
---- a/pkg/gui/presentation/icons/git_icons.go
-+++ b/pkg/gui/presentation/icons/git_icons.go
-@@ -14,6 +14,7 @@ var (
- 	MERGE_COMMIT_ICON            = "\U000f062d" // 󰘭
- 	DEFAULT_REMOTE_ICON          = "\U000f02a2" // 󰊢
- 	STASH_ICON                   = "\uf01c"     // 
-+	GITHUB_ICON                  = "\ue709"     // 
- 	LINKED_WORKTREE_ICON         = "\U000f0339" // 󰌹
- 	MISSING_LINKED_WORKTREE_ICON = "\U000f033a" // 󰌺
- )
 diff --git a/pkg/gui/presentation/pull_requests.go b/pkg/gui/presentation/pull_requests.go
 new file mode 100644
-index 000000000..f43b8058f
+index 000000000..408cf09d7
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests.go
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,425 @@
 +package presentation
 +
 +import (
@@ -2557,6 +2510,8 @@ index 000000000..f43b8058f
 +	"github.com/samber/lo"
 +)
 +
++const githubIcon = "\ue709" // 
++
 +func GetPullRequestListDisplayStrings(prs []*models.GithubPullRequest) [][]string {
 +	return lo.Map(prs, func(pr *models.GithubPullRequest, _ int) []string {
 +		headBranch := pr.HeadRefName
@@ -2564,7 +2519,7 @@ index 000000000..f43b8058f
 +			headBranch = pr.HeadRepositoryOwner.Login + ":" + headBranch
 +		}
 +		color := prRowColor(pr)
-+		icon := lo.Ternary(icons.IsIconEnabled(), icons.GITHUB_ICON, "#")
++		icon := lo.Ternary(icons.IsIconEnabled(), githubIcon, "#")
 +		title := "#" + pr.ID() + " " + pr.Title
 +		// Drafts are grayed out on the whole row
 +		if pr.State == "DRAFT" {
@@ -3061,14 +3016,31 @@ index 000000000..b2566cd1e
 +}
 diff --git a/pkg/gui/pull_requests.go b/pkg/gui/pull_requests.go
 new file mode 100644
-index 000000000..7cdc33453
+index 000000000..2b47c1a06
 --- /dev/null
 +++ b/pkg/gui/pull_requests.go
-@@ -0,0 +1,5 @@
+@@ -0,0 +1,22 @@
 +package gui
++
++import "github.com/jesseduffield/lazygit/pkg/gui/controllers"
 +
 +func init() {
 +	sidePanelViewNames["pullRequests"] = "pullRequests"
++}
++
++// attachPullRequestsControllers runs after the main view's controllers and before
++// the list controllers, since a controller attached later wins a shared key.
++func (gui *Gui) attachPullRequestsControllers(common *controllers.ControllerCommon) {
++	context := gui.State.Contexts.PullRequests
++	pullRequestsController := controllers.NewPullRequestsController(common)
++	controllers.AttachControllers(context,
++		controllers.NewSideWindowControllerFactory(common).Create(context),
++		controllers.NewSwitchToFocusedMainViewController(common, context),
++		pullRequestsController,
++	)
++	controllers.AttachControllers(gui.State.Contexts.Normal,
++		controllers.NewPullRequestsMainViewController(common, pullRequestsController),
++	)
 +}
 diff --git a/pkg/gui/services/custom_commands/pull_request.go b/pkg/gui/services/custom_commands/pull_request.go
 new file mode 100644
