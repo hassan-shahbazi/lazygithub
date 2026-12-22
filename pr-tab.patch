@@ -2522,7 +2522,7 @@ index af292b380..a524a5637 100644
  )
 diff --git a/pkg/gui/presentation/pull_requests.go b/pkg/gui/presentation/pull_requests.go
 new file mode 100644
-index 000000000..bb0105c80
+index 000000000..f43b8058f
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests.go
 @@ -0,0 +1,423 @@
@@ -2551,7 +2551,7 @@ index 000000000..bb0105c80
 +		}
 +		color := prRowColor(pr)
 +		icon := lo.Ternary(icons.IsIconEnabled(), icons.GITHUB_ICON, "#")
-+		title := pr.Title + " (#" + pr.ID() + ")"
++		title := "#" + pr.ID() + " " + pr.Title
 +		// Drafts are grayed out on the whole row
 +		if pr.State == "DRAFT" {
 +			return []string{color.Sprint(icon), color.Sprint(title), color.Sprint(pr.Author), color.Sprint(headBranch)}
@@ -2951,10 +2951,10 @@ index 000000000..bb0105c80
 +}
 diff --git a/pkg/gui/presentation/pull_requests_test.go b/pkg/gui/presentation/pull_requests_test.go
 new file mode 100644
-index 000000000..c537ee888
+index 000000000..b2566cd1e
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests_test.go
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,90 @@
 +package presentation
 +
 +import (
@@ -2962,8 +2962,23 @@ index 000000000..c537ee888
 +	"testing"
 +
 +	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/utils"
++	"github.com/samber/lo"
 +	"github.com/stretchr/testify/assert"
 +)
++
++func TestGetPullRequestListDisplayStrings(t *testing.T) {
++	prs := []*models.GithubPullRequest{{
++		Number:              42,
++		Title:               "Fix it",
++		Author:              "alice",
++		HeadRefName:         "fix",
++		State:               "OPEN",
++		HeadRepositoryOwner: models.GithubRepositoryOwner{Login: "bob"},
++	}}
++	row := GetPullRequestListDisplayStrings(prs)[0]
++	assert.Equal(t, []string{"#", "#42 Fix it", "alice", "bob:fix"}, lo.Map(row, func(s string, _ int) string { return utils.Decolorise(s) }))
++}
 +
 +func TestPullRequestHTMLToMarkdown(t *testing.T) {
 +	input := "a\n<details><summary>More</summary>\nsecret\n</details>\nb"
