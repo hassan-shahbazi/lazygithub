@@ -1,9 +1,9 @@
 diff --git a/pkg/commands/git_commands/github_pull_requests.go b/pkg/commands/git_commands/github_pull_requests.go
 new file mode 100644
-index 000000000..b49cbe8b8
+index 000000000..e9141b487
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests.go
-@@ -0,0 +1,896 @@
+@@ -0,0 +1,902 @@
 +package git_commands
 +
 +import (
@@ -881,15 +881,21 @@ index 000000000..b49cbe8b8
 +	return cmdObj
 +}
 +
-+func (self *GitHubCommands) FetchPullRequestRefCmdObj(task gocui.Task, remoteName string, number int) *oscommands.CmdObj {
++// FetchPullRequestRefCmdObj fetches the pull request head and its base branch, the two ends of its commit range.
++func (self *GitHubCommands) FetchPullRequestRefCmdObj(task gocui.Task, remoteName string, number int, baseRef string) *oscommands.CmdObj {
 +	cmdArgs := NewGitCmd("fetch").
 +		Arg(remoteName).
 +		Arg(fmt.Sprintf("+pull/%d/head:%s", number, (&models.GithubPullRequestRef{Number: number}).FullRefName())).
++		Arg(fmt.Sprintf("+refs/heads/%s:%s", baseRef, PullRequestBaseRef(remoteName, baseRef))).
 +		ToArgv()
 +
 +	cmdObj := self.cmd.New(cmdArgs)
 +	cmdObj.PromptOnCredentialRequest(task)
 +	return cmdObj
++}
++
++func PullRequestBaseRef(remoteName string, baseRef string) string {
++	return "refs/remotes/" + remoteName + "/" + baseRef
 +}
 +
 +// Fork PRs often use branch names like "master" that would clash with local
@@ -1054,10 +1060,10 @@ index da7bd79db..9c0d1267c 100644
  func (pr *GithubPullRequest) UserName() string {
 diff --git a/pkg/commands/models/github_pull_request.go b/pkg/commands/models/github_pull_request.go
 new file mode 100644
-index 000000000..95c1a38e3
+index 000000000..957cc3dcf
 --- /dev/null
 +++ b/pkg/commands/models/github_pull_request.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,86 @@
 +package models
 +
 +import (
@@ -1077,10 +1083,17 @@ index 000000000..95c1a38e3
 +type GithubPullRequestRef struct {
 +	Number int
 +	Title  string
++	// When set, FullRefName is the range Base..head, so the sub-commits log
++	// shows only the commits the pull request adds.
++	Base string
 +}
 +
 +func (self *GithubPullRequestRef) FullRefName() string {
-+	return fmt.Sprintf("refs/lazygit/pull/%d", self.Number)
++	head := fmt.Sprintf("refs/lazygit/pull/%d", self.Number)
++	if self.Base == "" {
++		return head
++	}
++	return self.Base + ".." + head
 +}
 +
 +func (self *GithubPullRequestRef) RefName() string {
@@ -1807,10 +1820,10 @@ index 000000000..570cddf08
 +}
 diff --git a/pkg/gui/controllers/pull_requests_controller.go b/pkg/gui/controllers/pull_requests_controller.go
 new file mode 100644
-index 000000000..63595e88a
+index 000000000..730c8c8c9
 --- /dev/null
 +++ b/pkg/gui/controllers/pull_requests_controller.go
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,640 @@
 +package controllers
 +
 +import (
@@ -1886,7 +1899,7 @@ index 000000000..63595e88a
 +		{
 +			Keys:              opts.GetKeys(opts.Config.Universal.GoInto),
 +			Handler:           self.withItem(self.viewCommits),
-+			GetDisabledReason: self.require(self.singleItemSelected()),
++			GetDisabledReason: self.require(self.singleItemSelected(self.detailsLoaded)),
 +			Description:       self.c.Tr.ViewCommits,
 +			DisplayOnScreen:   true,
 +		},
@@ -2342,10 +2355,11 @@ index 000000000..63595e88a
 +		return err
 +	}
 +
-+	ref := &models.GithubPullRequestRef{Number: pr.Number, Title: pr.Title}
++	base := self.c.Model().PullRequestDetails[pr.Number].BaseRefName
++	ref := &models.GithubPullRequestRef{Number: pr.Number, Title: pr.Title, Base: git_commands.PullRequestBaseRef(remote.Name, base)}
 +
 +	return self.c.WithWaitingStatus(self.c.Tr.FetchingPullRequest, func(task gocui.Task) error {
-+		if err := self.c.Git().GitHub.FetchPullRequestRefCmdObj(task, remote.Name, pr.Number).Run(); err != nil {
++		if err := self.c.Git().GitHub.FetchPullRequestRefCmdObj(task, remote.Name, pr.Number, base).Run(); err != nil {
 +			return err
 +		}
 +

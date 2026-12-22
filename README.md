@@ -58,7 +58,7 @@ Pull requests tab:
 | Key | lazygit key | Action |
 | --- | --- | --- |
 | `<space>` | `universal.select` | Check out the pull request branch |
-| `<enter>` | `universal.goInto` | View the pull request commits |
+| `<enter>` | `universal.goInto` | View the commits the pull request adds to its base branch |
 | `e` | `universal.edit` | Open the description and comments in the editor |
 | `p` | `universal.pull` | Refresh the pull request details |
 | `f` | `branches.fastForward` | Refresh the pull request list |
