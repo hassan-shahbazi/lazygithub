@@ -1,9 +1,9 @@
 diff --git a/pkg/commands/git_commands/github_pull_requests.go b/pkg/commands/git_commands/github_pull_requests.go
 new file mode 100644
-index 000000000..e9141b487
+index 000000000..4d535cd36
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests.go
-@@ -0,0 +1,902 @@
+@@ -0,0 +1,1007 @@
 +package git_commands
 +
 +import (
@@ -523,16 +523,7 @@ index 000000000..e9141b487
 +      commits(last: 1) {
 +        nodes {
 +          commit {
-+            statusCheckRollup {
-+              state
-+              contexts(first: 50) {
-+                nodes {
-+                  __typename
-+                  ... on CheckRun { name status conclusion }
-+                  ... on StatusContext { context state }
-+                }
-+              }
-+            }
++            %s
 +          }
 +        }
 +      }
@@ -576,7 +567,147 @@ index 000000000..e9141b487
 +      }
 +    }
 +  }
++}`, number, statusCheckRollupFields(number))
++}
++
++func statusCheckRollupFields(number int) string {
++	return fmt.Sprintf(`statusCheckRollup {
++  contexts(first: 100) {
++    nodes {
++      __typename
++      ... on CheckRun {
++        name status conclusion startedAt completedAt
++        isRequired(pullRequestNumber: %[1]d)
++        checkSuite { workflowRun { workflow { name } } }
++        steps(first: 100) { nodes { status } }
++      }
++      ... on StatusContext { context state isRequired(pullRequestNumber: %[1]d) }
++    }
++  }
 +}`, number)
++}
++
++func pullRequestChecksQuery(number int) string {
++	return fmt.Sprintf(`query($owner: String!, $repo: String!) {
++  repository(owner: $owner, name: $repo) {
++    pullRequest(number: %d) {
++      commits(last: 1) { nodes { commit { %s } } }
++    }
++  }
++}`, number, statusCheckRollupFields(number))
++}
++
++type pullRequestCommits struct {
++	Nodes []struct {
++		Commit *struct {
++			StatusCheckRollup *struct {
++				Contexts struct {
++					Nodes []struct {
++						Typename    string `json:"__typename"`
++						Name        string `json:"name"`
++						Status      string `json:"status"`
++						Conclusion  string `json:"conclusion"`
++						Context     string `json:"context"`
++						State       string `json:"state"`
++						IsRequired  bool   `json:"isRequired"`
++						StartedAt   string `json:"startedAt"`
++						CompletedAt string `json:"completedAt"`
++						CheckSuite  *struct {
++							WorkflowRun *struct {
++								Workflow struct {
++									Name string `json:"name"`
++								} `json:"workflow"`
++							} `json:"workflowRun"`
++						} `json:"checkSuite"`
++						Steps struct {
++							Nodes []struct {
++								Status string `json:"status"`
++							} `json:"nodes"`
++						} `json:"steps"`
++					} `json:"nodes"`
++				} `json:"contexts"`
++			} `json:"statusCheckRollup"`
++		} `json:"commit"`
++	} `json:"nodes"`
++}
++
++// checks returns the failed checks first, then the running ones.
++func (self pullRequestCommits) checks() []models.GithubCheck {
++	checks := []models.GithubCheck{}
++	if len(self.Nodes) == 0 || self.Nodes[0].Commit == nil || self.Nodes[0].Commit.StatusCheckRollup == nil {
++		return checks
++	}
++
++	rollup := self.Nodes[0].Commit.StatusCheckRollup
++	for _, node := range rollup.Contexts.Nodes {
++		switch node.Typename {
++		case "CheckRun":
++			check := models.GithubCheck{
++				Name:        node.Name,
++				Status:      node.Status,
++				Required:    node.IsRequired,
++				StartedAt:   parseCreatedAt(node.StartedAt),
++				CompletedAt: parseCreatedAt(node.CompletedAt),
++				StepsTotal:  len(node.Steps.Nodes),
++			}
++			if node.CheckSuite != nil && node.CheckSuite.WorkflowRun != nil {
++				check.Workflow = node.CheckSuite.WorkflowRun.Workflow.Name
++			}
++			if node.Status == "COMPLETED" {
++				check.Status = node.Conclusion
++			}
++			for _, step := range node.Steps.Nodes {
++				if step.Status == "COMPLETED" {
++					check.StepsDone++
++				}
++			}
++			checks = append(checks, check)
++		case "StatusContext":
++			checks = append(checks, models.GithubCheck{Name: node.Context, Status: node.State, Required: node.IsRequired})
++		}
++	}
++
++	rank := func(c models.GithubCheck) int {
++		switch {
++		case c.Failed():
++			return 0
++		case c.Running():
++			return 1
++		case c.Waiting():
++			return 2
++		default:
++			return 3
++		}
++	}
++	sort.SliceStable(checks, func(i, j int) bool { return rank(checks[i]) < rank(checks[j]) })
++	return checks
++}
++
++type pullRequestChecksResponse struct {
++	Data struct {
++		Repository struct {
++			PullRequest *struct {
++				Commits pullRequestCommits `json:"commits"`
++			} `json:"pullRequest"`
++		} `json:"repository"`
++	} `json:"data"`
++}
++
++func parsePullRequestChecks(body []byte) ([]models.GithubCheck, error) {
++	if err := parseMutationResponse(body); err != nil {
++		return nil, err
++	}
++
++	var result pullRequestChecksResponse
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, err
++	}
++	pr := result.Data.Repository.PullRequest
++	if pr == nil {
++		return nil, errors.New("pull request not found")
++	}
++
++	return pr.Commits.checks(), nil
 +}
 +
 +type PullRequestDetailsResponse struct {
@@ -612,25 +743,7 @@ index 000000000..e9141b487
 +						State  string                        `json:"state"`
 +					} `json:"nodes"`
 +				} `json:"latestOpinionatedReviews"`
-+				Commits struct {
-+					Nodes []struct {
-+						Commit *struct {
-+							StatusCheckRollup *struct {
-+								State    string `json:"state"`
-+								Contexts struct {
-+									Nodes []struct {
-+										Typename   string `json:"__typename"`
-+										Name       string `json:"name"`
-+										Status     string `json:"status"`
-+										Conclusion string `json:"conclusion"`
-+										Context    string `json:"context"`
-+										State      string `json:"state"`
-+									} `json:"nodes"`
-+								} `json:"contexts"`
-+							} `json:"statusCheckRollup"`
-+						} `json:"commit"`
-+					} `json:"nodes"`
-+				} `json:"commits"`
++				Commits       pullRequestCommits `json:"commits"`
 +				TimelineItems struct {
 +					Nodes []struct {
 +						Typename        string                        `json:"__typename"`
@@ -741,24 +854,7 @@ index 000000000..e9141b487
 +		}
 +	}
 +
-+	checksState := ""
-+	checks := []models.GithubCheck{}
-+	if len(pr.Commits.Nodes) > 0 && pr.Commits.Nodes[0].Commit != nil && pr.Commits.Nodes[0].Commit.StatusCheckRollup != nil {
-+		rollup := pr.Commits.Nodes[0].Commit.StatusCheckRollup
-+		checksState = rollup.State
-+		for _, node := range rollup.Contexts.Nodes {
-+			switch node.Typename {
-+			case "CheckRun":
-+				status := node.Status
-+				if node.Status == "COMPLETED" {
-+					status = node.Conclusion
-+				}
-+				checks = append(checks, models.GithubCheck{Name: node.Name, Status: status})
-+			case "StatusContext":
-+				checks = append(checks, models.GithubCheck{Name: node.Context, Status: node.State})
-+			}
-+		}
-+	}
++	checks := pr.Commits.checks()
 +
 +	// A group is a timeline item plus the review threads started in it. Replies
 +	// are only reachable through reviewThreads: GitHub leaves reply-only reviews
@@ -846,7 +942,6 @@ index 000000000..e9141b487
 +		State:           state,
 +		ReviewDecision:  pr.ReviewDecision,
 +		Reviewers:       reviewers,
-+		ChecksState:     checksState,
 +		Checks:          checks,
 +		Threads:         threads,
 +	}, nil
@@ -860,6 +955,16 @@ index 000000000..e9141b487
 +	}
 +
 +	return parsePullRequestDetails(body)
++}
++
++// FetchPullRequestChecks fetches only the checks of a pull request's last commit.
++func (self *GitHubCommands) FetchPullRequestChecks(repo *hosting_service.ServiceInfo, number int, token string) ([]models.GithubCheck, error) {
++	body, err := self.postGraphQL(repo.WebDomain, pullRequestChecksQuery(number), map[string]string{"owner": repo.Owner, "repo": repo.Repository}, token)
++	if err != nil {
++		return nil, err
++	}
++
++	return parsePullRequestChecks(body)
 +}
 +
 +// restEndpoint returns the REST API base URL for a GitHub host.
@@ -908,14 +1013,15 @@ index 000000000..e9141b487
 +}
 diff --git a/pkg/commands/git_commands/github_pull_requests_test.go b/pkg/commands/git_commands/github_pull_requests_test.go
 new file mode 100644
-index 000000000..821163c9f
+index 000000000..79fb8eaa8
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests_test.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,156 @@
 +package git_commands
 +
 +import (
 +	"testing"
++	"time"
 +
 +	"github.com/jesseduffield/lazygit/pkg/commands/models"
 +	"github.com/samber/lo"
@@ -991,6 +1097,30 @@ index 000000000..821163c9f
 +	assert.True(t, d.CanUpdateBranch)
 +}
 +
++func TestParsePullRequestChecks(t *testing.T) {
++	checks, err := parsePullRequestChecks([]byte(`{"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {
++  "contexts": {"nodes": [
++    {"__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": null, "isRequired": true, "startedAt": "2026-01-01T00:00:00Z", "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}, "steps": {"nodes": [{"status": "COMPLETED"}, {"status": "IN_PROGRESS"}, {"status": "PENDING"}]}},
++    {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "steps": {"nodes": [{"status": "COMPLETED"}]}},
++    {"__typename": "CheckRun", "name": "app", "status": "QUEUED", "conclusion": null, "steps": null},
++    {"__typename": "StatusContext", "context": "ci/ext", "state": "PENDING"},
++    {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-01-01T00:00:00Z", "completedAt": "2026-01-01T00:01:00Z", "checkSuite": {"workflowRun": null}, "steps": {"nodes": [{"status": "COMPLETED"}]}}
++  ]}
++}}}]}}}}}`))
++	assert.NoError(t, err)
++	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	assert.Equal(t, []models.GithubCheck{
++		{Name: "test", Status: "FAILURE", StartedAt: start, CompletedAt: start.Add(time.Minute), StepsDone: 1, StepsTotal: 1},
++		{Name: "build", Workflow: "CI", Status: "IN_PROGRESS", Required: true, StartedAt: start, StepsDone: 1, StepsTotal: 3},
++		{Name: "app", Status: "QUEUED"},
++		{Name: "ci/ext", Status: "PENDING"},
++		{Name: "lint", Status: "SUCCESS", StepsDone: 1, StepsTotal: 1},
++	}, checks)
++
++	_, err = parsePullRequestChecks([]byte(`{"errors": [{"message": "rate limited"}]}`))
++	assert.ErrorContains(t, err, "rate limited")
++}
++
 +func TestParsePullRequestDetailsThreadReplies(t *testing.T) {
 +	// The replies' reviews (r2, r3) are not in timelineItems, as on GitHub.
 +	body := `{
@@ -1060,10 +1190,10 @@ index da7bd79db..9c0d1267c 100644
  func (pr *GithubPullRequest) UserName() string {
 diff --git a/pkg/commands/models/github_pull_request.go b/pkg/commands/models/github_pull_request.go
 new file mode 100644
-index 000000000..957cc3dcf
+index 000000000..32bdbd36e
 --- /dev/null
 +++ b/pkg/commands/models/github_pull_request.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,120 @@
 +package models
 +
 +import (
@@ -1124,7 +1254,6 @@ index 000000000..957cc3dcf
 +	State           string           `json:"state"`
 +	ReviewDecision  string           `json:"reviewDecision"`
 +	Reviewers       []GithubReviewer `json:"reviewers"`
-+	ChecksState     string           `json:"checksState"`
 +	Checks          []GithubCheck    `json:"checks"`
 +	// A thread is one comment, or an inline comment with its replies
 +	Threads [][]GithubComment `json:"threads"`
@@ -1136,8 +1265,43 @@ index 000000000..957cc3dcf
 +}
 +
 +type GithubCheck struct {
-+	Name   string `json:"name"`
-+	Status string `json:"status"`
++	Name string `json:"name"`
++	// Empty for checks that are not GitHub Actions jobs
++	Workflow string `json:"workflow"`
++	Status   string `json:"status"`
++	Required bool   `json:"required"`
++	// Zero when GitHub has no such time
++	StartedAt   time.Time `json:"startedAt"`
++	CompletedAt time.Time `json:"completedAt"`
++	// Both 0 for checks that are not GitHub Actions jobs
++	StepsDone  int `json:"stepsDone"`
++	StepsTotal int `json:"stepsTotal"`
++}
++
++func (self GithubCheck) Failed() bool {
++	switch self.Status {
++	case "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE":
++		return true
++	default:
++		return false
++	}
++}
++
++func (self GithubCheck) Running() bool {
++	return self.Status == "IN_PROGRESS"
++}
++
++func (self GithubCheck) Waiting() bool {
++	switch self.Status {
++	case "PENDING", "QUEUED", "EXPECTED", "WAITING", "REQUESTED":
++		return true
++	default:
++		return false
++	}
++}
++
++func (self GithubCheck) Finished() bool {
++	return !self.Running() && !self.Waiting()
 +}
 +
 +type GithubComment struct {
@@ -1152,10 +1316,10 @@ index 000000000..957cc3dcf
 +}
 diff --git a/pkg/config/pull_requests_config.go b/pkg/config/pull_requests_config.go
 new file mode 100644
-index 000000000..7c511e88a
+index 000000000..44e909170
 --- /dev/null
 +++ b/pkg/config/pull_requests_config.go
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,22 @@
 +package config
 +
 +type PullRequestsConfig struct {
@@ -1165,6 +1329,9 @@ index 000000000..7c511e88a
 +	Filter string `yaml:"filter"`
 +	// leaf theme for the pull request details: arctic, forest, ocean, solarized-dark, or a path to a TOML theme file. Empty uses leaf's own config.
 +	Style string `yaml:"style"`
++	// Progress bar of running checks in the pull request details.
++	// One of: 'blocks' | 'slanted' | 'braille' | 'ascii'
++	ProgressStyle string `yaml:"progressStyle" jsonschema:"enum=blocks,enum=slanted,enum=braille,enum=ascii"`
 +}
 +
 +func init() {
@@ -1173,7 +1340,7 @@ index 000000000..7c511e88a
 +}
 +
 +func defaultPullRequestsConfig() PullRequestsConfig {
-+	return PullRequestsConfig{Enabled: true, Filter: "is:open"}
++	return PullRequestsConfig{Enabled: true, Filter: "is:open", ProgressStyle: "blocks"}
 +}
 diff --git a/pkg/config/user_config.go b/pkg/config/user_config.go
 index 140defcf3..68461c317 100644
@@ -1205,6 +1372,21 @@ index 140defcf3..68461c317 100644
  		},
  		Worktree: WorktreeConfig{
  			DefaultPath: "",
+diff --git a/pkg/config/user_config_validation.go b/pkg/config/user_config_validation.go
+index ef6f6c382..ed7ca1e46 100644
+--- a/pkg/config/user_config_validation.go
++++ b/pkg/config/user_config_validation.go
+@@ -54,6 +54,10 @@ func (config *UserConfig) Validate() error {
+ 		[]string{"always", "never", "when-maximised"}); err != nil {
+ 		return err
+ 	}
++	if err := validateEnum("git.pullRequests.progressStyle", config.Git.PullRequests.ProgressStyle,
++		[]string{"blocks", "slanted", "braille", "ascii"}); err != nil {
++		return err
++	}
+ 	if err := validateDiffRenderers(config.Git.DiffRenderers); err != nil {
+ 		return err
+ 	}
 diff --git a/pkg/gocui/gui.go b/pkg/gocui/gui.go
 index afc71a2ed..cd530c3a4 100644
 --- a/pkg/gocui/gui.go
@@ -1385,10 +1567,10 @@ index 4b3d1c429..6175ddd52 100644
  					return nil
 diff --git a/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
 new file mode 100644
-index 000000000..f62c78166
+index 000000000..f6652ec7d
 --- /dev/null
 +++ b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,222 @@
 +package helpers
 +
 +import (
@@ -1548,6 +1730,14 @@ index 000000000..f62c78166
 +		return nil, err
 +	}
 +	return self.c.Git().GitHub.FetchPullRequestDetails(&baseInfo.serviceInfo, number, baseInfo.authToken)
++}
++
++func (self *RefreshHelper) FetchPullRequestChecks(number int) ([]models.GithubCheck, error) {
++	baseInfo, err := self.requireGithubBase()
++	if err != nil {
++		return nil, err
++	}
++	return self.c.Git().GitHub.FetchPullRequestChecks(&baseInfo.serviceInfo, number, baseInfo.authToken)
 +}
 +
 +func (self *RefreshHelper) AddPullRequestComment(nodeID string, body string) error {
@@ -1785,10 +1975,10 @@ index 000000000..570cddf08
 +}
 diff --git a/pkg/gui/controllers/pull_requests_controller.go b/pkg/gui/controllers/pull_requests_controller.go
 new file mode 100644
-index 000000000..730c8c8c9
+index 000000000..636bc4e0d
 --- /dev/null
 +++ b/pkg/gui/controllers/pull_requests_controller.go
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,742 @@
 +package controllers
 +
 +import (
@@ -1808,7 +1998,14 @@ index 000000000..730c8c8c9
 +	"github.com/jesseduffield/lazygit/pkg/gui/controllers/helpers"
 +	"github.com/jesseduffield/lazygit/pkg/gui/presentation"
 +	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/jesseduffield/lazygit/pkg/utils"
 +	"github.com/samber/lo"
++)
++
++const (
++	checksPollInterval = 2 * time.Second
++	// Long enough for the workflows that a comment or a push starts to show up
++	checksPollDuration = time.Minute
 +)
 +
 +type PullRequestsController struct {
@@ -1819,6 +2016,8 @@ index 000000000..730c8c8c9
 +	renderedDetails  map[int]string
 +	renderingDetails map[int]bool
 +	unfoldComments   bool
++	// Counts the polls started, so that a new one ends the one before it
++	checksPoll int
 +}
 +
 +var _ types.IController = &PullRequestsController{}
@@ -1887,6 +2086,13 @@ index 000000000..730c8c8c9
 +			Handler:           self.withItem(self.refreshDetails),
 +			GetDisabledReason: self.require(self.singleItemSelected()),
 +			Description:       self.c.Tr.RefreshPullRequest,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys:              opts.GetKeys(opts.Config.Files.RefreshFiles),
++			Handler:           self.withItem(self.refreshChecks),
++			GetDisabledReason: self.require(self.singleItemSelected(self.detailsLoaded)),
++			Description:       self.c.Tr.RefreshPullRequestChecks,
 +			DisplayOnScreen:   true,
 +		},
 +		{
@@ -1960,7 +2166,7 @@ index 000000000..730c8c8c9
 +			if r != "" {
 +				task = types.NewRenderStringTask(r)
 +			} else if d != nil {
-+				task = types.NewRenderStringTask(presentation.FormatPullRequestDetails(d, self.unfoldComments))
++				task = types.NewRenderStringTask(presentation.FormatPullRequestDetails(d, self.unfoldComments, self.c.UserConfig().Git.PullRequests.ProgressStyle))
 +				if !rendered {
 +					self.renderInBackground(pr.Number, d)
 +				}
@@ -1979,13 +2185,98 @@ index 000000000..730c8c8c9
 +			}
 +		}
 +
-+		self.c.RenderToMainViews(types.RefreshMainOpts{
-+			Pair: self.c.MainViewPairs().Normal,
-+			Main: &types.ViewUpdateOpts{
-+				Title: self.c.Tr.PullRequestTitle,
-+				Task:  task,
-+			},
++		self.showInMain(task)
++	}
++}
++
++func (self *PullRequestsController) showInMain(task types.UpdateTask) {
++	self.c.RenderToMainViews(types.RefreshMainOpts{
++		Pair: self.c.MainViewPairs().Normal,
++		Main: &types.ViewUpdateOpts{
++			Title: self.c.Tr.PullRequestTitle,
++			Task:  task,
++		},
++	})
++}
++
++func (self *PullRequestsController) hasFocus(number int) bool {
++	pr := self.context().GetSelected()
++	return pr != nil && pr.Number == number && self.c.Context().CurrentSide() == self.context()
++}
++
++// startPollingChecks updates the checks of a pull request for a while, whatever
++// their state, because new workflows may start at any moment.
++func (self *PullRequestsController) startPollingChecks(number int) {
++	if !self.hasFocus(number) {
++		return
++	}
++	self.checksPoll++
++	self.scheduleChecksPoll(number, self.checksPoll, time.Now().Add(checksPollDuration), self.c.State().GetRepoGeneration())
++}
++
++func (self *PullRequestsController) scheduleChecksPoll(number int, poll int, end time.Time, repoGeneration int) {
++	time.AfterFunc(checksPollInterval, utils.SafeFunc(func() {
++		self.c.OnUIThreadBackground(func() error {
++			// A repo switch replaces this controller, but not its pending poll
++			if self.c.State().GetRepoGeneration() != repoGeneration || self.checksPoll != poll || time.Now().After(end) || !self.hasFocus(number) {
++				return nil
++			}
++			update := self.updateChecks(number)
++			self.c.OnWorkerBackground(func(gocui.Task) error {
++				if err := update(); err != nil {
++					self.c.Log.Warnf("Fetching pull request checks failed: %v", err)
++				}
++				self.scheduleChecksPoll(number, poll, end, repoGeneration)
++				return nil
++			})
++			return nil
 +		})
++	}))
++}
++
++func (self *PullRequestsController) refreshChecks(pr *models.GithubPullRequest) error {
++	update := self.updateChecks(pr.Number)
++	self.startPollingChecks(pr.Number)
++	return self.c.WithWaitingStatus(self.c.Tr.FetchingPullRequestChecks, func(gocui.Task) error {
++		return update()
++	})
++}
++
++// updateChecks returns the function that fetches and shows the checks, to run on a
++// worker. The rest of the details stays as it is.
++func (self *PullRequestsController) updateChecks(number int) func() error {
++	d := self.c.Model().PullRequestDetails[number]
++	width := self.c.Views().Main.InnerWidth()
++	unfold := self.unfoldComments
++	repoGeneration := self.c.State().GetRepoGeneration()
++
++	return func() error {
++		if d == nil {
++			return nil
++		}
++		checks, err := self.c.Helpers().Refresh.FetchPullRequestChecks(number)
++		if err != nil {
++			return err
++		}
++		updated := *d
++		updated.Checks = checks
++		rendered := self.renderDetails(&updated, width, unfold)
++		self.c.OnUIThreadBackground(func() error {
++			// Reloaded or refolded meanwhile: the next poll starts from the new details
++			if self.c.State().GetRepoGeneration() != repoGeneration || self.c.Model().PullRequestDetails[number] != d || self.unfoldComments != unfold {
++				return nil
++			}
++			self.c.Model().PullRequestDetails[number] = &updated
++			self.renderedDetails[number] = rendered
++			if self.hasFocus(number) {
++				if rendered == "" {
++					rendered = presentation.FormatPullRequestDetails(&updated, unfold, self.c.UserConfig().Git.PullRequests.ProgressStyle)
++				}
++				self.showInMain(types.NewRenderStringWithoutScrollTask(rendered))
++			}
++			return nil
++		})
++		return nil
 +	}
 +}
 +
@@ -2016,7 +2307,7 @@ index 000000000..730c8c8c9
 +	if theme := self.c.UserConfig().Git.PullRequests.Style; theme != "" {
 +		args = append(args, "--theme", theme)
 +	}
-+	out, err := self.c.OS().Cmd.New(args).SetStdin(presentation.PullRequestHTMLToMarkdown(presentation.FormatPullRequestDetailsMarkdown(d, unfold), unfold)).DontLog().RunWithOutput()
++	out, err := self.c.OS().Cmd.New(args).SetStdin(presentation.PullRequestHTMLToMarkdown(presentation.FormatPullRequestDetailsMarkdown(d, unfold, self.c.UserConfig().Git.PullRequests.ProgressStyle), unfold)).DontLog().RunWithOutput()
 +	if err != nil {
 +		return ""
 +	}
@@ -2052,6 +2343,7 @@ index 000000000..730c8c8c9
 +			if sel := self.context().GetSelected(); sel != nil && sel.Number == number {
 +				self.context().HandleRenderToMain()
 +			}
++			self.startPollingChecks(number)
 +			return nil
 +		})
 +		return nil
@@ -2409,7 +2701,7 @@ index 000000000..730c8c8c9
 +func (self *PullRequestsController) openInEditor(pr *models.GithubPullRequest) error {
 +	d := self.c.Model().PullRequestDetails[pr.Number]
 +	path := filepath.Join(self.c.OS().GetTempDir(), self.c.Git().RepoPaths.RepoName(), fmt.Sprintf("pr-%d.md", pr.Number))
-+	if err := self.c.OS().CreateFileWithContent(path, presentation.FormatPullRequestDetailsMarkdown(d, self.unfoldComments)); err != nil {
++	if err := self.c.OS().CreateFileWithContent(path, presentation.FormatPullRequestDetailsMarkdown(d, self.unfoldComments, self.c.UserConfig().Git.PullRequests.ProgressStyle)); err != nil {
 +		return err
 +	}
 +	return self.c.Helpers().Files.EditFiles([]string{path})
@@ -2489,10 +2781,10 @@ index 000000000..d585ae65f
 +}
 diff --git a/pkg/gui/presentation/pull_requests.go b/pkg/gui/presentation/pull_requests.go
 new file mode 100644
-index 000000000..408cf09d7
+index 000000000..3ce458c35
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests.go
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,553 @@
 +package presentation
 +
 +import (
@@ -2501,6 +2793,7 @@ index 000000000..408cf09d7
 +	"regexp"
 +	"strconv"
 +	"strings"
++	"time"
 +
 +	"github.com/jesseduffield/lazygit/pkg/commands/models"
 +	"github.com/jesseduffield/lazygit/pkg/gui/presentation/icons"
@@ -2553,9 +2846,9 @@ index 000000000..408cf09d7
 +	switch status {
 +	case "SUCCESS", "APPROVED":
 +		return style.FgGreen
-+	case "FAILURE", "ERROR", "CHANGES_REQUESTED", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED":
++	case "FAILURE", "ERROR", "CHANGES_REQUESTED", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE":
 +		return style.FgRed
-+	case "PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "REVIEW_REQUIRED", "WAITING":
++	case "PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "REVIEW_REQUIRED", "WAITING", "REQUESTED":
 +		return style.FgYellow
 +	default:
 +		return style.FgDefault
@@ -2566,9 +2859,9 @@ index 000000000..408cf09d7
 +	switch status {
 +	case "SUCCESS", "APPROVED":
 +		return "✅"
-+	case "FAILURE", "ERROR", "CHANGES_REQUESTED", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED":
++	case "FAILURE", "ERROR", "CHANGES_REQUESTED", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE":
 +		return "❌"
-+	case "PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "REVIEW_REQUIRED", "WAITING":
++	case "PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "REVIEW_REQUIRED", "WAITING", "REQUESTED":
 +		return "⏳"
 +	default:
 +		return ""
@@ -2581,6 +2874,128 @@ index 000000000..408cf09d7
 +		return status
 +	}
 +	return icon + " " + status
++}
++
++const checkProgressBarWidth = 10
++
++// The keys are the values of git.pullRequests.progressStyle.
++var checkProgressStyles = map[string]struct{ left, full, half, empty, right string }{
++	"blocks":  {full: "█", empty: "░"},
++	"slanted": {full: "▰", empty: "▱"},
++	"braille": {full: "⣿", half: "⡇", empty: "⣀"},
++	"ascii":   {left: "[", full: "#", empty: "-", right: "]"},
++}
++
++func progressBar(done int, total int, progressStyle string) string {
++	s := checkProgressStyles[progressStyle]
++	halves := done * checkProgressBarWidth * 2 / total
++	bar := strings.Repeat(s.full, halves/2)
++	empty := checkProgressBarWidth - halves/2
++	if s.half != "" && halves%2 == 1 {
++		bar += s.half
++		empty--
++	}
++	bar += strings.Repeat(s.empty, empty)
++	return fmt.Sprintf("%s%s%s %d/%d", s.left, bar, s.right, done, total)
++}
++
++// checkProgress returns a bar of the finished steps of a running check, or "" when it has no steps.
++func checkProgress(c models.GithubCheck, progressStyle string) string {
++	if !checkUnfinished(c) || c.StepsTotal == 0 {
++		return ""
++	}
++	return " " + progressBar(c.StepsDone, c.StepsTotal, progressStyle)
++}
++
++// checksByWorkflow merges the checks of each workflow into one, whose steps are
++// its jobs. Checks from outside GitHub Actions are grouped by the text before
++// the colon, e.g. "atlantis/plan: some/dir".
++func checksByWorkflow(checks []models.GithubCheck, now time.Time) []models.GithubCheck {
++	groups := lo.PartitionBy(checks, func(c models.GithubCheck) string {
++		prefix, _, _ := strings.Cut(c.Name, ":")
++		return lo.CoalesceOrEmpty(c.Workflow, prefix)
++	})
++	return lo.Map(groups, func(jobs []models.GithubCheck, _ int) models.GithubCheck {
++		prefix, _, _ := strings.Cut(jobs[0].Name, ":")
++		name := lo.CoalesceOrEmpty(jobs[0].Workflow, prefix)
++		merged := models.GithubCheck{Name: name, Status: jobs[0].Status, Required: anyCheckRequired(jobs)}
++		done := 0
++		for _, job := range jobs {
++			if job.Finished() {
++				done++
++			}
++			if checkDuration(job, now) == "" {
++				continue
++			}
++			if merged.StartedAt.IsZero() || job.StartedAt.Before(merged.StartedAt) {
++				merged.StartedAt = job.StartedAt
++			}
++			if job.CompletedAt.After(merged.CompletedAt) {
++				merged.CompletedAt = job.CompletedAt
++			}
++		}
++
++		if done < len(jobs) {
++			merged.CompletedAt = time.Time{}
++			merged.StepsDone, merged.StepsTotal = done, len(jobs)
++		}
++		switch {
++		case lo.SomeBy(jobs, models.GithubCheck.Failed):
++			merged.Status = "FAILURE"
++		case done < len(jobs):
++			merged.Status = lo.Ternary(lo.SomeBy(jobs, models.GithubCheck.Running), "IN_PROGRESS", "QUEUED")
++		case lo.SomeBy(jobs, func(c models.GithubCheck) bool { return c.Status == "SUCCESS" }):
++			merged.Status = "SUCCESS"
++		}
++		return merged
++	})
++}
++
++// checkUnfinished also holds for a workflow with a failed job while its other jobs still run.
++func checkUnfinished(c models.GithubCheck) bool {
++	return !c.Finished() || (c.StepsTotal > 0 && c.CompletedAt.IsZero())
++}
++
++func checkName(c models.GithubCheck) string {
++	return c.Name + lo.Ternary(c.Required, " 🔒", "")
++}
++
++// checkIcon stands in for the status word, to keep the rows narrow.
++func checkIcon(c models.GithubCheck) string {
++	if c.Waiting() {
++		return "🕒"
++	}
++	return lo.CoalesceOrEmpty(prStatusIcon(c.Status), "➖")
++}
++
++// checkDuration returns how long a check took, or has been running for. Queued
++// checks have a start time too, but nothing has run yet.
++func checkDuration(c models.GithubCheck, now time.Time) string {
++	end := c.CompletedAt
++	if c.Waiting() {
++		return ""
++	}
++	if checkUnfinished(c) {
++		end = now
++	}
++	d := end.Sub(c.StartedAt).Round(time.Second)
++	if c.StartedAt.IsZero() || d <= 0 {
++		return ""
++	}
++	return d.String()
++}
++
++func anyCheckRequired(checks []models.GithubCheck) bool {
++	return lo.SomeBy(checks, func(c models.GithubCheck) bool { return c.Required })
++}
++
++// leaf also turns runs of hyphens into dashes
++var mdSpecial = regexp.MustCompile("[\\\\`*<>]|--+")
++
++func mdEscape(s string) string {
++	return mdSpecial.ReplaceAllStringFunc(s, func(m string) string {
++		return "\\" + strings.Join(strings.Split(m, ""), "\\")
++	})
 +}
 +
 +func mdTableCell(s string) string {
@@ -2730,7 +3145,7 @@ index 000000000..408cf09d7
 +
 +var commentSeparator = "\n\n### " + commentRule + "\n\n"
 +
-+func FormatPullRequestDetailsMarkdown(d *models.GithubPullRequestDetails, unfold bool) string {
++func FormatPullRequestDetailsMarkdown(d *models.GithubPullRequestDetails, unfold bool, progressStyle string) string {
 +	sections := []string{
 +		fmt.Sprintf("# #%d %s", d.Number, d.Title),
 +		fmt.Sprintf("**State:** %s · **Author:** @%s\n%s", d.State, d.Author, d.Url),
@@ -2755,17 +3170,22 @@ index 000000000..408cf09d7
 +	}
 +	sections = append(sections, reviewSection)
 +
-+	checks := "NONE"
-+	if d.ChecksState != "" {
-+		checks = mdStatus(d.ChecksState)
-+	}
-+	checksSection := "## Checks: " + checks
++	checksSection := "## Checks"
 +	if len(d.Checks) == 0 {
 +		checksSection += "\n\n_No checks_"
 +	} else {
-+		lines := []string{"| Check | Status |", "|---|---|"}
-+		for _, c := range d.Checks {
-+			lines = append(lines, fmt.Sprintf("| %s | %s |", mdTableCell(c.Name), mdTableCell(mdStatus(c.Status))))
++		rows := d.Checks
++		nameTitle := "▼ Check"
++		if !unfold {
++			rows = checksByWorkflow(d.Checks, time.Now())
++			nameTitle = "▶ Workflow"
++		}
++		lines := []string{"| " + nameTitle + " | Progress | Time |", "|---|---|---|"}
++		for _, c := range rows {
++			lines = append(lines, fmt.Sprintf("| %s | %s | %s |",
++				mdTableCell(mdEscape(checkName(c))),
++				checkIcon(c)+mdEscape(checkProgress(c, progressStyle)),
++				checkDuration(c, time.Now())))
 +		}
 +		checksSection += "\n\n" + strings.Join(lines, "\n")
 +	}
@@ -2829,7 +3249,7 @@ index 000000000..408cf09d7
 +	return strings.Join(sections, "\n\n")
 +}
 +
-+func FormatPullRequestDetails(d *models.GithubPullRequestDetails, unfold bool) string {
++func FormatPullRequestDetails(d *models.GithubPullRequestDetails, unfold bool, progressStyle string) string {
 +	lines := []string{
 +		style.AttrBold.Sprint("#" + strconv.Itoa(d.Number) + " " + d.Title),
 +		"State: " + WithPrColor(d.State, d.State, false) + "   " + style.FgCyan.Sprint("Author: "+d.Author),
@@ -2854,13 +3274,13 @@ index 000000000..408cf09d7
 +	}
 +	lines = append(lines, "")
 +
-+	checks := "NONE"
-+	if d.ChecksState != "" {
-+		checks = prStatusColor(d.ChecksState).Sprint(d.ChecksState)
++	lines = append(lines, "Checks:")
++	if len(d.Checks) == 0 {
++		lines = append(lines, "  none")
 +	}
-+	lines = append(lines, "Checks: "+checks)
-+	for _, c := range d.Checks {
-+		lines = append(lines, "  "+c.Name+"  "+prStatusColor(c.Status).Sprint(c.Status))
++	for _, c := range lo.Ternary(unfold, d.Checks, checksByWorkflow(d.Checks, time.Now())) {
++		status := prStatusColor(c.Status).Sprint(checkIcon(c) + checkProgress(c, progressStyle))
++		lines = append(lines, "  "+strings.Join(lo.Compact([]string{checkName(c), status, checkDuration(c, time.Now())}), "  "))
 +	}
 +	lines = append(lines, "")
 +
@@ -2920,15 +3340,16 @@ index 000000000..408cf09d7
 +}
 diff --git a/pkg/gui/presentation/pull_requests_test.go b/pkg/gui/presentation/pull_requests_test.go
 new file mode 100644
-index 000000000..b2566cd1e
+index 000000000..79ead6050
 --- /dev/null
 +++ b/pkg/gui/presentation/pull_requests_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,188 @@
 +package presentation
 +
 +import (
 +	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/jesseduffield/lazygit/pkg/commands/models"
 +	"github.com/jesseduffield/lazygit/pkg/utils"
@@ -2984,13 +3405,110 @@ index 000000000..b2566cd1e
 +	}
 +}
 +
++func TestPullRequestDetailsShowProgressOfRunningChecks(t *testing.T) {
++	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	d := &models.GithubPullRequestDetails{Checks: []models.GithubCheck{
++		{Name: "test --a|b", Status: "FAILURE", Required: true, StartedAt: start, CompletedAt: start.Add(134 * time.Second)},
++		{Name: "build", Status: "IN_PROGRESS", StepsDone: 3, StepsTotal: 6},
++		{Name: "lint", Status: "SUCCESS", StartedAt: start, CompletedAt: start.Add(9 * time.Second), StepsDone: 4, StepsTotal: 4},
++		{Name: "app", Status: "QUEUED"},
++		{Name: "docs", Status: "SKIPPED"},
++	}}
++
++	md := FormatPullRequestDetailsMarkdown(d, true, "blocks")
++	assert.Contains(t, md, "| docs | ➖ |")
++	assert.Contains(t, md, "| build | ⏳ █████░░░░░ 3/6 |  |")
++	assert.Contains(t, md, "## Checks\n")
++	assert.Contains(t, md, `| ▼ Check |`)
++	assert.Contains(t, md, `| test \-\-a\|b 🔒 | ❌ | 2m14s |`)
++	assert.Contains(t, FormatPullRequestDetailsMarkdown(d, true, "ascii"), `[#####\-\-\-\-\-] 3/6`)
++	assert.Contains(t, md, "| lint | ✅ | 9s |")
++	assert.Contains(t, md, "| app | 🕒 |")
++	assert.Contains(t, utils.Decolorise(FormatPullRequestDetails(d, true, "blocks")), "  test --a|b 🔒  ❌  2m14s\n  build  ⏳ █████░░░░░ 3/6\n")
++}
++
++func TestFoldedChecksShowOneRowPerWorkflow(t *testing.T) {
++	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	at := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
++	d := &models.GithubPullRequestDetails{Checks: []models.GithubCheck{
++		{Name: "atlantis/plan: a", Status: "FAILURE"},
++		{Name: "e2e", Workflow: "CI", Status: "IN_PROGRESS", StepsDone: 1, StepsTotal: 9},
++		{Name: "deploy", Workflow: "Deploy", Status: "IN_PROGRESS", StepsDone: 3, StepsTotal: 6},
++		{Name: "atlantis/plan", Status: "SUCCESS"},
++		{Name: "unit", Workflow: "CI", Status: "SUCCESS", Required: true},
++		{Name: "lint", Workflow: "Lint", Status: "SUCCESS", StartedAt: at(0), CompletedAt: at(10), StepsDone: 2, StepsTotal: 2},
++		{Name: "format", Workflow: "Lint", Status: "SKIPPED", StartedAt: at(90), CompletedAt: at(90)},
++		{Name: "types", Workflow: "Lint", Status: "SUCCESS", StartedAt: at(5), CompletedAt: at(65), StepsDone: 2, StepsTotal: 2},
++	}}
++
++	md := FormatPullRequestDetailsMarkdown(d, false, "blocks")
++	assert.Contains(t, md, strings.Join([]string{
++		`| ▶ Workflow | Progress | Time |`,
++		"|---|---|---|",
++		"| atlantis/plan | ❌ |  |",
++		`| CI 🔒 | ⏳ █████░░░░░ 1/2 |  |`,
++		"| Deploy | ⏳ ░░░░░░░░░░ 0/1 |  |",
++		"| Lint | ✅ | 1m5s |",
++	}, "\n")+"\n\n")
++	assert.Contains(t, utils.Decolorise(FormatPullRequestDetails(d, false, "blocks")), "  CI 🔒  ⏳ █████░░░░░ 1/2\n")
++	assert.Equal(t, "e2e", d.Checks[1].Name)
++}
++
++func TestChecksByWorkflowKeepsProgressAfterAFailedJob(t *testing.T) {
++	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	merged := checksByWorkflow([]models.GithubCheck{
++		{Name: "a", Workflow: "CI", Status: "FAILURE", StartedAt: start, CompletedAt: start.Add(time.Second)},
++		{Name: "b", Workflow: "CI", Status: "QUEUED"},
++	}, start.Add(time.Minute))
++
++	assert.Len(t, merged, 1)
++	assert.Equal(t, "❌", checkIcon(merged[0]))
++	assert.Equal(t, " █████░░░░░ 1/2", checkProgress(merged[0], "blocks"))
++	assert.Equal(t, "1m0s", checkDuration(merged[0], start.Add(time.Minute)))
++}
++
++func TestFoldedWorkflowWaitsWhenNoJobRuns(t *testing.T) {
++	d := &models.GithubPullRequestDetails{Checks: []models.GithubCheck{
++		{Name: "atlantis/apply: a", Status: "PENDING"},
++		{Name: "atlantis/apply: b", Status: "SUCCESS"},
++		{Name: "gate", Workflow: "Deploy", Status: "WAITING"},
++		{Name: "build", Workflow: "Deploy", Status: "IN_PROGRESS"},
++	}}
++
++	md := FormatPullRequestDetailsMarkdown(d, false, "blocks")
++	assert.Contains(t, md, "| atlantis/apply | 🕒 █████░░░░░ 1/2 |  |")
++	assert.Contains(t, md, "| Deploy | ⏳ ░░░░░░░░░░ 0/2 |  |")
++}
++
++func TestCheckDuration(t *testing.T) {
++	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	now := start.Add(65 * time.Second)
++	assert.Equal(t, "1m5s", checkDuration(models.GithubCheck{Status: "IN_PROGRESS", StartedAt: start}, now))
++	assert.Equal(t, "10s", checkDuration(models.GithubCheck{Status: "SUCCESS", StartedAt: start, CompletedAt: start.Add(10 * time.Second)}, now))
++	assert.Empty(t, checkDuration(models.GithubCheck{Status: "QUEUED", StartedAt: start}, now))
++	assert.Empty(t, checkDuration(models.GithubCheck{Status: "PENDING"}, now))
++}
++
++func TestCheckProgressStyles(t *testing.T) {
++	bar := func(progressStyle string, done int) string {
++		return checkProgress(models.GithubCheck{Status: "IN_PROGRESS", StepsDone: done, StepsTotal: 11}, progressStyle)
++	}
++
++	assert.Equal(t, " ████░░░░░░ 5/11", bar("blocks", 5))
++	assert.Equal(t, " ▰▰▰▰▱▱▱▱▱▱ 5/11", bar("slanted", 5))
++	assert.Equal(t, " ⣿⣿⣿⣿⡇⣀⣀⣀⣀⣀ 5/11", bar("braille", 5))
++	assert.Equal(t, " [####------] 5/11", bar("ascii", 5))
++	assert.Equal(t, " ⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀ 0/11", bar("braille", 0))
++	assert.Equal(t, " ⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿ 11/11", bar("braille", 11))
++}
++
 +func TestFormatPullRequestDetailsMarkdownSeparatesComments(t *testing.T) {
 +	d := &models.GithubPullRequestDetails{Threads: [][]models.GithubComment{
 +		{{Author: "bob", Path: "f.go", Body: "above\n\n---\n\nbelow"}, {Author: "alice", Path: "f.go", Body: "reply"}},
 +		{{Author: "carol", Body: "lgtm"}},
 +	}}
 +
-+	out := FormatPullRequestDetailsMarkdown(d, false)
++	out := FormatPullRequestDetailsMarkdown(d, false, "blocks")
 +	sections := strings.Split(out[strings.Index(out, "## Comments (3)"):], commentSeparator)
 +	assert.Len(t, sections, 2)
 +	assert.Contains(t, sections[0], "above\n\n---\n\nbelow")
@@ -3189,10 +3707,10 @@ index b71d084a6..3019051c4 100644
  }
 diff --git a/pkg/i18n/english_pull_requests.go b/pkg/i18n/english_pull_requests.go
 new file mode 100644
-index 000000000..d859792fd
+index 000000000..d57382d22
 --- /dev/null
 +++ b/pkg/i18n/english_pull_requests.go
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,107 @@
 +package i18n
 +
 +type PullRequestTranslations struct {
@@ -3202,6 +3720,8 @@ index 000000000..d859792fd
 +	LoadingPullRequestDetails         string
 +	OpenPullRequestInEditor           string
 +	RefreshPullRequest                string
++	RefreshPullRequestChecks          string
++	FetchingPullRequestChecks         string
 +	AddPullRequestComment             string
 +	AddPullRequestCommentInEditor     string
 +	PullRequestCommentBodyTitle       string
@@ -3253,6 +3773,8 @@ index 000000000..d859792fd
 +		LoadingPullRequestDetails:         "Loading details...",
 +		OpenPullRequestInEditor:           "Open pull request description in editor",
 +		RefreshPullRequest:                "Refresh pull request details",
++		RefreshPullRequestChecks:          "Refresh pull request checks",
++		FetchingPullRequestChecks:         "Fetching pull request checks",
 +		AddPullRequestComment:             "Add comment",
 +		AddPullRequestCommentInEditor:     "Add comment using editor",
 +		PullRequestCommentBodyTitle:       "Comment body",
@@ -3286,7 +3808,7 @@ index 000000000..d859792fd
 +		MergingPullRequest:                "Merging pull request",
 +		PullRequestMerged:                 "Pull request merged",
 +		PullRequestNotOpen:                "Only open pull requests can be merged",
-+		TogglePullRequestFolds:            "Fold/unfold hidden comments and sections",
++		TogglePullRequestFolds:            "Fold/unfold checks, hidden comments and sections",
 +		UpdatePullRequestBranch:           "Update branch with base",
 +		UpdateBranchMergeMethod:           "Update with merge commit",
 +		UpdateBranchRebaseMethod:          "Update with rebase",

@@ -39,6 +39,7 @@ git:
     enabled: true
     filter: "is:open review-requested:@me"
     style: "forest"
+    progressStyle: "braille"
 ```
 
 | Key | Values | Default |
@@ -46,6 +47,7 @@ git:
 | `git.pullRequests.enabled` | `true`, `false`. `false` stops all pull request requests and leaves the tab empty | `true` |
 | `git.pullRequests.filter` | A GitHub web search filter, for example `is:open review-requested:@me` | `is:open` |
 | `git.pullRequests.style` | The leaf theme for pull request details: `arctic`, `forest`, `ocean`, `solarized-dark`, or a path to a TOML theme file. Empty uses leaf's own config | `""` |
+| `git.pullRequests.progressStyle` | The progress bar of running checks: `blocks` (`████░░░░░░`), `slanted` (`▰▰▰▰▱▱▱▱▱▱`), `braille` (`⣿⣿⣿⣿⡇⣀⣀⣀⣀⣀`) or `ascii` (`[####------]`) | `blocks` |
 
 A `gui.sidePanels` setting of your own replaces the default panels. Add `pullRequests` to one of its panels to show the tab, for example `[branches, pullRequests, remotes, tags]`.
 
@@ -61,6 +63,8 @@ Pull requests tab:
 | `<enter>` | `universal.goInto` | View the commits the pull request adds to its base branch |
 | `e` | `universal.edit` | Open the description and comments in the editor |
 | `p` | `universal.pull` | Refresh the pull request details |
+| `r` | `files.refreshFiles` | Refresh only the checks |
+| `=` | `files.expandAll` | Fold or unfold the checks, hidden comments and collapsed sections |
 | `f` | `branches.fastForward` | Refresh the pull request list |
 | `c` | `files.commitChanges` | Add a comment |
 | `C` | `files.commitChangesWithEditor` | Add a comment in the editor |
@@ -70,6 +74,8 @@ Pull requests tab:
 | `o` | `branches.createPullRequest` | Open in the browser, after a confirmation |
 | `G` | `branches.openPullRequestInBrowser` | Open in the browser |
 | `<c-y>` | `branches.copyPullRequestURL` | Copy the pull request URL |
+
+The checks are folded into one row per workflow, with a progress bar of its finished jobs, and `=` shows them all. For one minute after the details load or `r` refreshes the checks, they update every 2 seconds without reloading the rest of the details. Selecting another pull request or panel stops the updates. `⏳` marks running checks and `🕒` those that have not started. Unfolded GitHub Actions jobs show a progress bar of their finished steps. Failed checks come first, then running and waiting ones, and 🔒 marks the checks required to merge.
 
 Custom commands bind to the tab with `context: 'pullRequests'`. `{{.SelectedPullRequest}}` has the fields `Number`, `Title`, `Url`, `State`, `Author`, `HeadRefName` and `HeadOwner`:
 
