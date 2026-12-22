@@ -3056,6 +3056,61 @@ index 000000000..7cdc33453
 +func init() {
 +	sidePanelViewNames["pullRequests"] = "pullRequests"
 +}
+diff --git a/pkg/gui/services/custom_commands/pull_request.go b/pkg/gui/services/custom_commands/pull_request.go
+new file mode 100644
+index 000000000..d7526b1fa
+--- /dev/null
++++ b/pkg/gui/services/custom_commands/pull_request.go
+@@ -0,0 +1,29 @@
++package custom_commands
++
++import "github.com/jesseduffield/lazygit/pkg/commands/models"
++
++type PullRequest struct {
++	Number      int
++	Title       string
++	Url         string
++	State       string
++	Author      string
++	HeadRefName string
++	HeadOwner   string
++}
++
++func pullRequestShimFromModel(pr *models.GithubPullRequest) *PullRequest {
++	if pr == nil {
++		return nil
++	}
++
++	return &PullRequest{
++		Number:      pr.Number,
++		Title:       pr.Title,
++		Url:         pr.Url,
++		State:       pr.State,
++		Author:      pr.Author,
++		HeadRefName: pr.HeadRefName,
++		HeadOwner:   pr.HeadRepositoryOwner.Login,
++	}
++}
+diff --git a/pkg/gui/services/custom_commands/session_state_loader.go b/pkg/gui/services/custom_commands/session_state_loader.go
+index a524d13a1..9ea674fe6 100644
+--- a/pkg/gui/services/custom_commands/session_state_loader.go
++++ b/pkg/gui/services/custom_commands/session_state_loader.go
+@@ -209,6 +209,7 @@ type SessionState struct {
+ 	SelectedCommitFile     *CommitFile
+ 	SelectedCommitFilePath string
+ 	SelectedWorktree       *Worktree
++	SelectedPullRequest    *PullRequest
+ 	CheckedOutBranch       *Branch
+ }
+ 
+@@ -254,6 +255,7 @@ func (self *SessionStateLoader) call() *SessionState {
+ 		SelectedCommitFile:     commitFileShimFromModelRemote(self.c.Contexts().CommitFiles.GetSelectedFile()),
+ 		SelectedCommitFilePath: selectedCommitFilePath,
+ 		SelectedWorktree:       worktreeShimFromModelRemote(self.c.Contexts().Worktrees.GetSelected()),
++		SelectedPullRequest:    pullRequestShimFromModel(self.c.Contexts().PullRequests.GetSelected()),
+ 		CheckedOutBranch:       branchShimFromModelBranch(self.refsHelper.GetCheckedOutRef()),
+ 	}
+ }
 diff --git a/pkg/gui/side_panels.go b/pkg/gui/side_panels.go
 index 8b327b197..7b9b5b666 100644
 --- a/pkg/gui/side_panels.go

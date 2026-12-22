@@ -71,6 +71,16 @@ Pull requests tab:
 | `G` | `branches.openPullRequestInBrowser` | Open in the browser |
 | `<c-y>` | `branches.copyPullRequestURL` | Copy the pull request URL |
 
+Custom commands bind to the tab with `context: 'pullRequests'`. `{{.SelectedPullRequest}}` has the fields `Number`, `Title`, `Url`, `State`, `Author`, `HeadRefName` and `HeadOwner`:
+
+```yaml
+customCommands:
+  - key: "<c-o>"
+    context: "pullRequests"
+    command: "gh pr checks {{.SelectedPullRequest.Number}} --watch"
+    output: terminal
+```
+
 Focused diff of a pull request commit, or of a file in it (`0` from the commits or files panel):
 
 | Key | lazygit key | Action |
