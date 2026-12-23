@@ -1,9 +1,134 @@
+diff --git a/pkg/commands/git_commands/github_job_logs.go b/pkg/commands/git_commands/github_job_logs.go
+new file mode 100644
+index 000000000..8a35546b3
+--- /dev/null
++++ b/pkg/commands/git_commands/github_job_logs.go
+@@ -0,0 +1,74 @@
++package git_commands
++
++import (
++	"fmt"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/hosting_service"
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++)
++
++const maxStepLogLines = 2000
++
++// FetchJobLog returns the log of each step of a finished job. GitHub has no log for a running job.
++func (self *GitHubCommands) FetchJobLog(repo *hosting_service.ServiceInfo, job models.GithubWorkflowJob, token string) ([]models.GithubStepLog, error) {
++	body, err := self.restRequest("GET", repo, fmt.Sprintf("actions/jobs/%d/logs", job.Id), nil, token)
++	if err != nil {
++		return nil, err
++	}
++	return splitJobLog(string(body), job.Steps), nil
++}
++
++// Colors too: GitHub prints scripts in the color of the step titles
++var terminalEscape = regexp.MustCompile("\x1b(?:\\[[0-9;:?]*[A-Za-z]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|[^\\[\\]])")
++
++// splitJobLog assigns the lines of a job's log to its steps. The log does not
++// name the steps, so this goes by time. The API rounds the start of a step down
++// to the second, and within that second a line that usually opens a step decides.
++func splitJobLog(log string, steps []models.GithubCheck) []models.GithubStepLog {
++	logs := make([]models.GithubStepLog, len(steps))
++	next := func(i int) int {
++		for i++; i < len(steps); i++ {
++			if !steps[i].StartedAt.IsZero() && steps[i].Status != "SKIPPED" {
++				return i
++			}
++		}
++		return i
++	}
++
++	current := next(-1)
++	if current == len(steps) {
++		return logs
++	}
++	log = strings.TrimSuffix(strings.TrimPrefix(log, "\ufeff"), "\n")
++	for _, line := range strings.Split(log, "\n") {
++		stamp, text, _ := strings.Cut(line, " ")
++		at, err := time.Parse(time.RFC3339Nano, stamp)
++		if err != nil {
++			text = line
++		} else {
++			for n := next(current); n < len(steps) && !at.Before(steps[n].StartedAt.Add(time.Second)); n = next(current) {
++				current = n
++			}
++			opensStep := strings.HasPrefix(text, "##[group]Run ") || text == "Post job cleanup." || text == "Cleaning up orphan processes"
++			if n := next(current); opensStep && n < len(steps) && !at.Before(steps[n].StartedAt) {
++				current = n
++			}
++		}
++
++		// A progress bar overwrites its line, so only its last state counts
++		text = strings.TrimRight(text, "\r")
++		text = text[strings.LastIndex(text, "\r")+1:]
++		logs[current].Lines = append(logs[current].Lines, terminalEscape.ReplaceAllString(text, ""))
++	}
++
++	for i := range logs {
++		if dropped := len(logs[i].Lines) - maxStepLogLines; dropped > 0 {
++			logs[i].Dropped = dropped
++			logs[i].Lines = append([]string(nil), logs[i].Lines[dropped:]...)
++		}
++	}
++	return logs
++}
+diff --git a/pkg/commands/git_commands/github_job_logs_test.go b/pkg/commands/git_commands/github_job_logs_test.go
+new file mode 100644
+index 000000000..343eb864e
+--- /dev/null
++++ b/pkg/commands/git_commands/github_job_logs_test.go
+@@ -0,0 +1,39 @@
++package git_commands
++
++import (
++	"testing"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/samber/lo"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestSplitJobLog(t *testing.T) {
++	step := func(status string, second int) models.GithubCheck {
++		return models.GithubCheck{Status: status, StartedAt: time.Date(2026, 1, 1, 0, 0, second, 0, time.UTC)}
++	}
++	steps := []models.GithubCheck{
++		step("SUCCESS", 10), // set up
++		step("SUCCESS", 11), // checkout
++		step("SKIPPED", 12),
++		step("FAILURE", 12), // test, without an opening line
++		step("SUCCESS", 14), // post checkout
++	}
++	logs := splitJobLog("\ufeff"+
++		"2026-01-01T00:00:10.5000000Z runner\n"+
++		"2026-01-01T00:00:11.2000000Z still setting up\n"+
++		"2026-01-01T00:00:11.3000000Z ##[group]Run actions/checkout\r\n"+
++		"2026-01-01T00:00:11.4000000Z 10%\r50%\r100%\n"+
++		"2026-01-01T00:00:13.1000000Z \x1b[31mred\x1b[0m\x1b[2K\x1b[1A\x1b]0;title\x07\n"+
++		"without a time\n"+
++		"2026-01-01T00:00:14.0000000Z Post job cleanup.\n", steps)
++
++	assert.Equal(t, [][]string{
++		{"runner", "still setting up"},
++		{"##[group]Run actions/checkout", "100%"},
++		nil,
++		{"red", "without a time"},
++		{"Post job cleanup."},
++	}, lo.Map(logs, func(l models.GithubStepLog, _ int) []string { return l.Lines }))
++}
 diff --git a/pkg/commands/git_commands/github_pull_requests.go b/pkg/commands/git_commands/github_pull_requests.go
 new file mode 100644
-index 000000000..4d535cd36
+index 000000000..ac200bfc3
 --- /dev/null
 +++ b/pkg/commands/git_commands/github_pull_requests.go
-@@ -0,0 +1,1007 @@
+@@ -0,0 +1,978 @@
 +package git_commands
 +
 +import (
@@ -397,37 +522,8 @@ index 000000000..4d535cd36
 +
 +// AddPullRequestLineComment adds a comment on a PR diff via the REST API.
 +func (self *GitHubCommands) AddPullRequestLineComment(repo *hosting_service.ServiceInfo, number int, c PullRequestLineComment, token string) error {
-+	bodyBytes, err := json.Marshal(pullRequestLineCommentPayload(c))
-+	if err != nil {
-+		return err
-+	}
-+
-+	url := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments", restEndpoint(repo.WebDomain), repo.Owner, repo.Repository, number)
-+	req, err := http.NewRequest("POST", url, bytes.NewBuffer(bodyBytes))
-+	if err != nil {
-+		return err
-+	}
-+
-+	req.Header.Set("Authorization", "token "+token)
-+	req.Header.Set("Accept", "application/vnd.github+json")
-+	req.Header.Set("Content-Type", "application/json")
-+
-+	client := &http.Client{}
-+	resp, err := client.Do(req)
-+	if err != nil {
-+		return err
-+	}
-+	defer resp.Body.Close()
-+
-+	respBody, err := io.ReadAll(resp.Body)
-+	if err != nil {
-+		return err
-+	}
-+
-+	if resp.StatusCode == http.StatusCreated {
-+		return nil
-+	}
-+	return parseRESTError(resp.Status, respBody)
++	_, err := self.restRequest("POST", repo, fmt.Sprintf("pulls/%d/comments", number), pullRequestLineCommentPayload(c), token)
++	return err
 +}
 +
 +// FetchOpenPullRequests fetches the repo's pull requests matching the GitHub search filter.
@@ -1173,6 +1269,496 @@ index 000000000..79fb8eaa8
 +	assert.True(t, d.Threads[2][0].Resolved)
 +	assert.Equal(t, 2, d.Threads[2][0].ThreadSize)
 +}
+diff --git a/pkg/commands/git_commands/github_workflows.go b/pkg/commands/git_commands/github_workflows.go
+new file mode 100644
+index 000000000..93c871760
+--- /dev/null
++++ b/pkg/commands/git_commands/github_workflows.go
+@@ -0,0 +1,410 @@
++package git_commands
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"sort"
++	"strings"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/hosting_service"
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/utils"
++	"github.com/samber/lo"
++	"golang.org/x/sync/errgroup"
++	"gopkg.in/yaml.v3"
++)
++
++// ErrNoWorkflowDispatch is returned for a workflow that can only be started by its events.
++var ErrNoWorkflowDispatch = errors.New("the workflow has no workflow_dispatch trigger on this branch")
++
++// restRequest sends a request to a path below the repo, and returns the body of a successful response.
++func (self *GitHubCommands) restRequest(method string, repo *hosting_service.ServiceInfo, path string, payload any, token string) ([]byte, error) {
++	var body io.Reader
++	if payload != nil {
++		data, err := json.Marshal(payload)
++		if err != nil {
++			return nil, err
++		}
++		body = bytes.NewReader(data)
++	}
++
++	req, err := http.NewRequest(method, fmt.Sprintf("%s/repos/%s/%s/%s", restEndpoint(repo.WebDomain), repo.Owner, repo.Repository, path), body)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Authorization", "token "+token)
++	req.Header.Set("Accept", "application/vnd.github+json")
++	req.Header.Set("Content-Type", "application/json")
++
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++
++	respBody, err := io.ReadAll(resp.Body)
++	if err != nil {
++		return nil, err
++	}
++	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++		return nil, parseRESTError(resp.Status, respBody)
++	}
++	return respBody, nil
++}
++
++func restStatus(status string, conclusion string) string {
++	return strings.ToUpper(lo.Ternary(status == "completed", conclusion, status))
++}
++
++type workflowRunResponse struct {
++	ID           int64  `json:"id"`
++	WorkflowID   int64  `json:"workflow_id"`
++	Name         string `json:"name"`
++	DisplayTitle string `json:"display_title"`
++	Status       string `json:"status"`
++	Conclusion   string `json:"conclusion"`
++	RunNumber    int    `json:"run_number"`
++	RunAttempt   int    `json:"run_attempt"`
++	Event        string `json:"event"`
++	HeadBranch   string `json:"head_branch"`
++	HeadSha      string `json:"head_sha"`
++	HtmlURL      string `json:"html_url"`
++	CreatedAt    string `json:"created_at"`
++	RunStartedAt string `json:"run_started_at"`
++	UpdatedAt    string `json:"updated_at"`
++	Actor        *struct {
++		Login string `json:"login"`
++	} `json:"triggering_actor"`
++}
++
++func (self workflowRunResponse) toModel() *models.GithubWorkflowRun {
++	run := &models.GithubWorkflowRun{
++		GithubCheck: models.GithubCheck{
++			Name:      self.Name,
++			Status:    restStatus(self.Status, self.Conclusion),
++			StartedAt: parseCreatedAt(self.RunStartedAt),
++		},
++		Id:         self.ID,
++		WorkflowId: self.WorkflowID,
++		Title:      self.DisplayTitle,
++		Number:     self.RunNumber,
++		Attempt:    self.RunAttempt,
++		Event:      self.Event,
++		Branch:     self.HeadBranch,
++		Sha:        self.HeadSha,
++		Url:        self.HtmlURL,
++		CreatedAt:  parseCreatedAt(self.CreatedAt),
++	}
++	if self.Actor != nil {
++		run.Actor = self.Actor.Login
++	}
++	if self.Status == "completed" {
++		run.CompletedAt = parseCreatedAt(self.UpdatedAt)
++	}
++	return run
++}
++
++func parseWorkflowRuns(body []byte) ([]*models.GithubWorkflowRun, error) {
++	var result struct {
++		WorkflowRuns []workflowRunResponse `json:"workflow_runs"`
++	}
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, err
++	}
++	return lo.Map(result.WorkflowRuns, func(r workflowRunResponse, _ int) *models.GithubWorkflowRun { return r.toModel() }), nil
++}
++
++func parseWorkflowJobs(body []byte) ([]models.GithubWorkflowJob, error) {
++	type item struct {
++		Name        string `json:"name"`
++		Status      string `json:"status"`
++		Conclusion  string `json:"conclusion"`
++		StartedAt   string `json:"started_at"`
++		CompletedAt string `json:"completed_at"`
++	}
++	toCheck := func(i item) models.GithubCheck {
++		return models.GithubCheck{
++			Name:        i.Name,
++			Status:      restStatus(i.Status, i.Conclusion),
++			StartedAt:   parseCreatedAt(i.StartedAt),
++			CompletedAt: parseCreatedAt(i.CompletedAt),
++		}
++	}
++	var result struct {
++		Jobs []struct {
++			item
++			ID    int64  `json:"id"`
++			Steps []item `json:"steps"`
++		} `json:"jobs"`
++	}
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, err
++	}
++
++	jobs := make([]models.GithubWorkflowJob, 0, len(result.Jobs))
++	for _, j := range result.Jobs {
++		job := models.GithubWorkflowJob{GithubCheck: toCheck(j.item), Id: j.ID}
++		for _, s := range j.Steps {
++			step := toCheck(s)
++			if step.Finished() {
++				job.StepsDone++
++			}
++			job.Steps = append(job.Steps, step)
++		}
++		job.StepsTotal = len(job.Steps)
++		jobs = append(jobs, job)
++	}
++	return jobs, nil
++}
++
++// FetchWorkflows returns the workflows of the repo by name, with their latest runs.
++func (self *GitHubCommands) FetchWorkflows(repo *hosting_service.ServiceInfo, token string) ([]*models.GithubWorkflow, error) {
++	body, err := self.restRequest("GET", repo, "actions/workflows?per_page=100", nil, token)
++	if err != nil {
++		return nil, err
++	}
++	var result struct {
++		Workflows []struct {
++			ID      int64  `json:"id"`
++			Name    string `json:"name"`
++			Path    string `json:"path"`
++			State   string `json:"state"`
++			HtmlURL string `json:"html_url"`
++		} `json:"workflows"`
++	}
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, err
++	}
++
++	manual, err := self.fetchManualWorkflows(repo, token)
++	if err != nil {
++		self.Log.Warnf("Reading the triggers of the workflows failed: %v", err)
++	}
++
++	workflows := []*models.GithubWorkflow{}
++	for _, w := range result.Workflows {
++		if w.State == "deleted" {
++			continue
++		}
++		workflows = append(workflows, &models.GithubWorkflow{Id: w.ID, Name: w.Name, Path: w.Path, Url: w.HtmlURL, Disabled: w.State != "active", Manual: manual[w.Path]})
++	}
++	sort.SliceStable(workflows, func(i, j int) bool {
++		return strings.ToLower(workflows[i].Name) < strings.ToLower(workflows[j].Name)
++	})
++
++	// The runs of the whole repo would only cover its busiest workflows
++	var group errgroup.Group
++	group.SetLimit(10)
++	for _, workflow := range workflows {
++		group.Go(utils.SafeFuncWithError(func() error {
++			runs, err := self.FetchWorkflowRuns(repo, workflow.Id, 1, token)
++			if len(runs) > 0 {
++				workflow.Latest = runs[0]
++			}
++			return err
++		}))
++	}
++	return workflows, group.Wait()
++}
++
++const workflowFilesQuery = `query($owner: String!, $repo: String!) {
++  repository(owner: $owner, name: $repo) {
++    object(expression: "HEAD:.github/workflows") {
++      ... on Tree { entries { path object { ... on Blob { text } } } }
++    }
++  }
++}`
++
++// fetchManualWorkflows returns the paths of the workflows that can be started by hand.
++func (self *GitHubCommands) fetchManualWorkflows(repo *hosting_service.ServiceInfo, token string) (map[string]bool, error) {
++	body, err := self.postGraphQL(repo.WebDomain, workflowFilesQuery, map[string]string{"owner": repo.Owner, "repo": repo.Repository}, token)
++	if err != nil {
++		return nil, err
++	}
++	var result struct {
++		Data struct {
++			Repository struct {
++				Object struct {
++					Entries []struct {
++						Path   string `json:"path"`
++						Object struct {
++							Text string `json:"text"`
++						} `json:"object"`
++					} `json:"entries"`
++				} `json:"object"`
++			} `json:"repository"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, err
++	}
++	manual := map[string]bool{}
++	for _, file := range result.Data.Repository.Object.Entries {
++		_, err := parseWorkflowInputs([]byte(file.Object.Text))
++		manual[file.Path] = err == nil
++	}
++	return manual, nil
++}
++
++// FetchLatestRuns returns the latest run per workflow ID, for the workflows that
++// ran recently and for the given ones.
++func (self *GitHubCommands) FetchLatestRuns(repo *hosting_service.ServiceInfo, workflowIDs []int64, token string) (map[int64]*models.GithubWorkflowRun, error) {
++	body, err := self.restRequest("GET", repo, "actions/runs?per_page=30&exclude_pull_requests=true", nil, token)
++	if err != nil {
++		return nil, err
++	}
++	runs, err := parseWorkflowRuns(body)
++	if err != nil {
++		return nil, err
++	}
++	latest := map[int64]*models.GithubWorkflowRun{}
++	add := func(runs []*models.GithubWorkflowRun) {
++		for _, run := range runs {
++			if latest[run.WorkflowId] == nil {
++				latest[run.WorkflowId] = run
++			}
++		}
++	}
++	add(runs)
++	for _, id := range workflowIDs {
++		if latest[id] != nil {
++			continue
++		}
++		runs, err := self.FetchWorkflowRuns(repo, id, 1, token)
++		if err != nil {
++			return nil, err
++		}
++		add(runs)
++	}
++	return latest, nil
++}
++
++func (self *GitHubCommands) FetchWorkflowRuns(repo *hosting_service.ServiceInfo, workflowID int64, count int, token string) ([]*models.GithubWorkflowRun, error) {
++	body, err := self.restRequest("GET", repo, fmt.Sprintf("actions/workflows/%d/runs?per_page=%d&exclude_pull_requests=true", workflowID, count), nil, token)
++	if err != nil {
++		return nil, err
++	}
++	return parseWorkflowRuns(body)
++}
++
++// FetchWorkflowRun returns a run with its jobs. Without a run ID it is the
++// latest run of the workflow, or nil if the workflow never ran.
++func (self *GitHubCommands) FetchWorkflowRun(repo *hosting_service.ServiceInfo, workflowID int64, runID int64, token string) (*models.GithubWorkflowRun, error) {
++	var run *models.GithubWorkflowRun
++	if runID == 0 {
++		runs, err := self.FetchWorkflowRuns(repo, workflowID, 1, token)
++		if err != nil || len(runs) == 0 {
++			return nil, err
++		}
++		run = runs[0]
++	} else {
++		body, err := self.restRequest("GET", repo, fmt.Sprintf("actions/runs/%d?exclude_pull_requests=true", runID), nil, token)
++		if err != nil {
++			return nil, err
++		}
++		var r workflowRunResponse
++		if err := json.Unmarshal(body, &r); err != nil {
++			return nil, err
++		}
++		run = r.toModel()
++	}
++
++	body, err := self.restRequest("GET", repo, fmt.Sprintf("actions/runs/%d/jobs?per_page=100", run.Id), nil, token)
++	if err != nil {
++		return nil, err
++	}
++	run.Jobs, err = parseWorkflowJobs(body)
++	return run, err
++}
++
++// FetchWorkflowInputs reads the inputs from the workflow file on the branch,
++// because the API does not list them.
++func (self *GitHubCommands) FetchWorkflowInputs(repo *hosting_service.ServiceInfo, path string, branch string, token string) ([]models.GithubWorkflowInput, error) {
++	body, err := self.restRequest("GET", repo, "contents/"+path+"?ref="+url.QueryEscape(branch), nil, token)
++	if err != nil {
++		return nil, err
++	}
++	var file struct {
++		Content []byte `json:"content"` // decoded from base64
++	}
++	if err := json.Unmarshal(body, &file); err != nil {
++		return nil, err
++	}
++	return parseWorkflowInputs(file.Content)
++}
++
++func parseWorkflowInputs(file []byte) ([]models.GithubWorkflowInput, error) {
++	var workflow struct {
++		On yaml.Node `yaml:"on"`
++	}
++	if err := yaml.Unmarshal(file, &workflow); err != nil {
++		return nil, err
++	}
++
++	// The triggers are a name, a list of names, or a map of names to settings
++	if workflow.On.Kind != yaml.MappingNode {
++		var triggers []string
++		if workflow.On.Decode(&triggers) != nil {
++			triggers = []string{workflow.On.Value}
++		}
++		if !lo.Contains(triggers, "workflow_dispatch") {
++			return nil, ErrNoWorkflowDispatch
++		}
++		return nil, nil
++	}
++
++	var triggers map[string]yaml.Node
++	if err := workflow.On.Decode(&triggers); err != nil {
++		return nil, err
++	}
++	dispatchNode, ok := triggers["workflow_dispatch"]
++	if !ok {
++		return nil, ErrNoWorkflowDispatch
++	}
++	var dispatch struct {
++		Inputs yaml.Node `yaml:"inputs"`
++	}
++	if err := dispatchNode.Decode(&dispatch); err != nil {
++		return nil, err
++	}
++
++	inputs := []models.GithubWorkflowInput{}
++	// A map node alternates keys and values, and unlike a Go map it keeps their order
++	for i := 0; i+1 < len(dispatch.Inputs.Content); i += 2 {
++		var settings struct {
++			Description string    `yaml:"description"`
++			Type        string    `yaml:"type"`
++			Default     yaml.Node `yaml:"default"`
++			Required    bool      `yaml:"required"`
++			Options     []string  `yaml:"options"`
++		}
++		if err := dispatch.Inputs.Content[i+1].Decode(&settings); err != nil {
++			return nil, err
++		}
++		inputs = append(inputs, models.GithubWorkflowInput{
++			Name:        dispatch.Inputs.Content[i].Value,
++			Description: settings.Description,
++			Type:        settings.Type,
++			Default:     settings.Default.Value,
++			Required:    settings.Required,
++			Options:     settings.Options,
++		})
++	}
++	return inputs, nil
++}
++
++func (self *GitHubCommands) StartWorkflow(repo *hosting_service.ServiceInfo, workflowID int64, branch string, inputs map[string]string, token string) error {
++	_, err := self.restRequest("POST", repo, fmt.Sprintf("actions/workflows/%d/dispatches", workflowID), map[string]any{"ref": branch, "inputs": inputs}, token)
++	return err
++}
++
++// ChangeWorkflowRun runs an action on a run: "cancel", "rerun" or "rerun-failed-jobs".
++func (self *GitHubCommands) ChangeWorkflowRun(repo *hosting_service.ServiceInfo, runID int64, action string, token string) error {
++	_, err := self.restRequest("POST", repo, fmt.Sprintf("actions/runs/%d/%s", runID, action), nil, token)
++	return err
++}
+diff --git a/pkg/commands/git_commands/github_workflows_test.go b/pkg/commands/git_commands/github_workflows_test.go
+new file mode 100644
+index 000000000..53de6ab5a
+--- /dev/null
++++ b/pkg/commands/git_commands/github_workflows_test.go
+@@ -0,0 +1,68 @@
++package git_commands
++
++import (
++	"testing"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestParseWorkflowInputs(t *testing.T) {
++	inputs, err := parseWorkflowInputs([]byte(`
++name: deploy
++on:
++  push:
++  workflow_dispatch:
++    inputs:
++      target:
++        description: Where to deploy
++        type: choice
++        options: [staging, production]
++        required: true
++      dry_run:
++        type: boolean
++        default: true
++      note:
++`))
++	assert.NoError(t, err)
++	assert.Equal(t, []models.GithubWorkflowInput{
++		{Name: "target", Description: "Where to deploy", Type: "choice", Options: []string{"staging", "production"}, Required: true},
++		{Name: "dry_run", Type: "boolean", Default: "true"},
++		{Name: "note"},
++	}, inputs)
++
++	for _, startable := range []string{"on: workflow_dispatch", "on: [push, workflow_dispatch]", "on:\n  workflow_dispatch:"} {
++		inputs, err := parseWorkflowInputs([]byte(startable))
++		assert.NoError(t, err, startable)
++		assert.Empty(t, inputs, startable)
++	}
++	for _, eventOnly := range []string{"on: push", "on: [push, pull_request]", "on:\n  push:", "name: x"} {
++		_, err := parseWorkflowInputs([]byte(eventOnly))
++		assert.ErrorIs(t, err, ErrNoWorkflowDispatch, eventOnly)
++	}
++}
++
++func TestParseWorkflowRunsAndJobs(t *testing.T) {
++	runs, err := parseWorkflowRuns([]byte(`{"workflow_runs": [
++  {"id": 2, "workflow_id": 7, "name": "CI", "display_title": "Fix it", "status": "in_progress", "conclusion": null, "run_number": 12, "run_attempt": 1, "event": "push", "head_branch": "main", "updated_at": "2026-01-01T00:05:00Z", "triggering_actor": {"login": "bob"}},
++  {"id": 1, "workflow_id": 7, "status": "completed", "conclusion": "failure", "updated_at": "2026-01-01T00:05:00Z", "triggering_actor": null}
++]}`))
++	assert.NoError(t, err)
++	assert.Equal(t, "IN_PROGRESS", runs[0].Status)
++	assert.True(t, runs[0].CompletedAt.IsZero())
++	assert.Equal(t, "bob", runs[0].Actor)
++	assert.Equal(t, "FAILURE", runs[1].Status)
++	assert.Equal(t, time.Date(2026, 1, 1, 0, 5, 0, 0, time.UTC), runs[1].CompletedAt)
++
++	jobs, err := parseWorkflowJobs([]byte(`{"jobs": [{"name": "build", "status": "in_progress", "conclusion": null, "steps": [
++  {"name": "checkout", "status": "completed", "conclusion": "success"},
++  {"name": "compile", "status": "in_progress", "conclusion": null},
++  {"name": "test", "status": "pending", "conclusion": null}
++]}]}`))
++	assert.NoError(t, err)
++	assert.Len(t, jobs, 1)
++	assert.Equal(t, 1, jobs[0].StepsDone)
++	assert.Equal(t, 3, jobs[0].StepsTotal)
++	assert.Equal(t, "PENDING", jobs[0].Steps[2].Status)
++}
 diff --git a/pkg/commands/models/github.go b/pkg/commands/models/github.go
 index da7bd79db..9c0d1267c 100644
 --- a/pkg/commands/models/github.go
@@ -1314,9 +1900,88 @@ index 000000000..32bdbd36e
 +	ThreadSize  int       `json:"threadSize"`
 +	Hidden      string    `json:"hidden"`
 +}
+diff --git a/pkg/commands/models/github_workflow.go b/pkg/commands/models/github_workflow.go
+new file mode 100644
+index 000000000..e45e3477f
+--- /dev/null
++++ b/pkg/commands/models/github_workflow.go
+@@ -0,0 +1,73 @@
++package models
++
++import (
++	"strconv"
++	"time"
++)
++
++type GithubWorkflow struct {
++	Id     int64
++	Name   string
++	Path   string // e.g. ".github/workflows/ci.yml", or "dynamic/..." for GitHub's own
++	Url    string
++	Latest *GithubWorkflowRun // nil if it never ran
++	// Set in the GitHub settings, e.g. after 60 days without activity
++	Disabled bool
++	// Has a workflow_dispatch trigger on the default branch
++	Manual bool
++}
++
++func (self *GithubWorkflow) ID() string {
++	return strconv.FormatInt(self.Id, 10)
++}
++
++func (self *GithubWorkflow) URN() string {
++	return "workflow-" + self.ID()
++}
++
++type GithubWorkflowRun struct {
++	GithubCheck
++
++	Id         int64
++	WorkflowId int64
++	Title      string
++	Number     int
++	Attempt    int
++	Event      string
++	Branch     string
++	Sha        string
++	Actor      string
++	Url        string
++	CreatedAt  time.Time
++	Jobs       []GithubWorkflowJob // Only filled for the run on display
++}
++
++func (self *GithubWorkflowRun) ID() string {
++	return strconv.FormatInt(self.Id, 10)
++}
++
++func (self *GithubWorkflowRun) URN() string {
++	return "workflow-run-" + self.ID()
++}
++
++type GithubWorkflowJob struct {
++	GithubCheck
++
++	Id    int64
++	Steps []GithubCheck
++}
++
++type GithubStepLog struct {
++	Lines   []string
++	Dropped int // Lines before these, left out of a very long log
++}
++
++// GithubWorkflowInput is an input of a workflow's workflow_dispatch trigger.
++type GithubWorkflowInput struct {
++	Name        string
++	Description string
++	Type        string
++	Default     string
++	Required    bool
++	Options     []string
++}
 diff --git a/pkg/config/pull_requests_config.go b/pkg/config/pull_requests_config.go
 new file mode 100644
-index 000000000..44e909170
+index 000000000..21fac18c6
 --- /dev/null
 +++ b/pkg/config/pull_requests_config.go
 @@ -0,0 +1,22 @@
@@ -1336,7 +2001,7 @@ index 000000000..44e909170
 +
 +func init() {
 +	ValidSidePanelTabs = append(ValidSidePanelTabs, "pullRequests")
-+	ValidCustomCommandContexts = append(ValidCustomCommandContexts, "pullRequests")
++	ValidCustomCommandContexts = append(ValidCustomCommandContexts, "pullRequests", "workflows", "workflowRuns")
 +}
 +
 +func defaultPullRequestsConfig() PullRequestsConfig {
@@ -1416,31 +2081,35 @@ index afc71a2ed..cd530c3a4 100644
  		}
  		if globalKb == nil && kb.viewName == "" {
 diff --git a/pkg/gui/context/context.go b/pkg/gui/context/context.go
-index 280f45642..6837241a8 100644
+index 280f45642..e05c88733 100644
 --- a/pkg/gui/context/context.go
 +++ b/pkg/gui/context/context.go
-@@ -82,6 +82,7 @@ type ContextTree struct {
+@@ -82,6 +82,9 @@ type ContextTree struct {
  	Menu              *MenuContext
  	Branches          *BranchesContext
  	Tags              *TagsContext
 +	PullRequests      *PullRequestsContext
++	Workflows         *WorkflowsContext
++	WorkflowRuns      *WorkflowRunsContext
  	LocalCommits      *LocalCommitsContext
  	CommitFiles       *CommitFilesContext
  	Remotes           *RemotesContext
-@@ -125,6 +126,7 @@ func (self *ContextTree) Flatten() []types.Context {
+@@ -125,6 +128,9 @@ func (self *ContextTree) Flatten() []types.Context {
  		self.Remotes,
  		self.RemoteBranches,
  		self.Tags,
 +		self.PullRequests,
++		self.Workflows,
++		self.WorkflowRuns,
  		self.Branches,
  		self.CommitFiles,
  		self.ReflogCommits,
 diff --git a/pkg/gui/context/pull_requests_context.go b/pkg/gui/context/pull_requests_context.go
 new file mode 100644
-index 000000000..ef8fb8dce
+index 000000000..5bb98764e
 --- /dev/null
 +++ b/pkg/gui/context/pull_requests_context.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,85 @@
 +package context
 +
 +import (
@@ -1458,6 +2127,9 @@ index 000000000..ef8fb8dce
 +type PullRequestsContext struct {
 +	*FilteredListViewModel[*models.GithubPullRequest]
 +	*ListContextTrait
++
++	// The context focused last in the upper half of the tab
++	LastFocused types.Context
 +}
 +
 +var _ types.IListContext = (*PullRequestsContext)(nil)
@@ -1495,6 +2167,26 @@ index 000000000..ef8fb8dce
 +	}
 +}
 +
++// LeadsTo reports whether c is this list, or was entered from it: the commits of a
++// pull request, or the files of one of them.
++func (self *PullRequestsContext) LeadsTo(c types.Context) bool {
++	for ; c != nil; c = c.GetParentContext() {
++		if c.GetKey() == self.GetKey() {
++			return true
++		}
++	}
++	return false
++}
++
++// UpperHalf returns what the upper half of the tab shows. The commits and files are
++// shared with other panels, which can have taken them over.
++func (self *PullRequestsContext) UpperHalf() types.Context {
++	if self.LeadsTo(self.LastFocused) {
++		return self.LastFocused
++	}
++	return self
++}
++
 +func (self *PullRequestsContext) HandleRender() {
 +	if !self.c.UserConfig().Git.PullRequests.Enabled && self.list.Len() == 0 {
 +		self.GetViewTrait().SetContent(self.c.Tr.PullRequestsDisabled)
@@ -1503,18 +2195,148 @@ index 000000000..ef8fb8dce
 +	}
 +	self.ListContextTrait.HandleRender()
 +}
+diff --git a/pkg/gui/context/pull_requests_context_test.go b/pkg/gui/context/pull_requests_context_test.go
+new file mode 100644
+index 000000000..1e248f1cf
+--- /dev/null
++++ b/pkg/gui/context/pull_requests_context_test.go
+@@ -0,0 +1,26 @@
++package context
++
++import (
++	"testing"
++
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestPullRequestsUpperHalf(t *testing.T) {
++	newContext := func(key types.ContextKey) types.Context {
++		return NewSimpleContext(NewBaseContext(NewBaseContextOpts{Key: key, Kind: types.SIDE_CONTEXT}))
++	}
++	pullRequests := &PullRequestsContext{ListContextTrait: &ListContextTrait{Context: newContext(PULL_REQUESTS_CONTEXT_KEY)}}
++	branches, commits, files := newContext(LOCAL_BRANCHES_CONTEXT_KEY), newContext(SUB_COMMITS_CONTEXT_KEY), newContext(COMMIT_FILES_CONTEXT_KEY)
++	assert.Equal(t, types.Context(pullRequests), pullRequests.UpperHalf())
++
++	commits.SetParentContext(pullRequests)
++	files.SetParentContext(commits)
++	pullRequests.LastFocused = files
++	assert.Equal(t, files, pullRequests.UpperHalf())
++
++	// The commits panel now shows the commits of a branch
++	commits.SetParentContext(branches)
++	assert.Equal(t, types.Context(pullRequests), pullRequests.UpperHalf())
++}
 diff --git a/pkg/gui/context/setup.go b/pkg/gui/context/setup.go
-index 04d035388..cce7b58da 100644
+index 04d035388..09d72dbe6 100644
 --- a/pkg/gui/context/setup.go
 +++ b/pkg/gui/context/setup.go
-@@ -37,6 +37,7 @@ func NewContextTree(c *ContextCommon) *ContextTree {
+@@ -37,6 +37,9 @@ func NewContextTree(c *ContextCommon) *ContextTree {
  		SubCommits:      NewSubCommitsContext(c),
  		Branches:        NewBranchesContext(c),
  		Tags:            NewTagsContext(c),
 +		PullRequests:    NewPullRequestsContext(c),
++		Workflows:       NewWorkflowsContext(c),
++		WorkflowRuns:    NewWorkflowRunsContext(c),
  		Stash:           NewStashContext(c),
  		Suggestions:     NewSuggestionsContext(c),
  		Normal:          NewMainContext(c.Views().Main, "main", NORMAL_MAIN_CONTEXT_KEY, c),
+diff --git a/pkg/gui/context/workflows_context.go b/pkg/gui/context/workflows_context.go
+new file mode 100644
+index 000000000..eb2c2f766
+--- /dev/null
++++ b/pkg/gui/context/workflows_context.go
+@@ -0,0 +1,90 @@
++package context
++
++import (
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/gui/presentation"
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++)
++
++const (
++	WORKFLOWS_CONTEXT_KEY     types.ContextKey = "workflows"
++	WORKFLOW_RUNS_CONTEXT_KEY types.ContextKey = "workflowRuns"
++)
++
++func init() {
++	AllContextKeys = append(AllContextKeys, WORKFLOWS_CONTEXT_KEY, WORKFLOW_RUNS_CONTEXT_KEY)
++}
++
++// WorkflowsContext is the lower half of the pull requests tab, together with WorkflowRunsContext.
++type WorkflowsContext struct {
++	*FilteredListViewModel[*models.GithubWorkflow]
++	*ListContextTrait
++
++	// The workflow whose runs the lower half shows, or 0 when it shows the workflows
++	RunsOf int64
++}
++
++// WorkflowRunsContext takes the place of the workflows while the runs of one are shown.
++type WorkflowRunsContext struct {
++	*FilteredListViewModel[*models.GithubWorkflowRun]
++	*ListContextTrait
++	*DynamicTitleBuilder
++}
++
++var (
++	_ types.IListContext = (*WorkflowsContext)(nil)
++	_ types.IListContext = (*WorkflowRunsContext)(nil)
++)
++
++func NewWorkflowsContext(c *ContextCommon) *WorkflowsContext {
++	viewModel := NewFilteredListViewModel(
++		func() []*models.GithubWorkflow { return c.Model().Workflows },
++		func(workflow *models.GithubWorkflow) []string { return []string{workflow.Name, workflow.Path} },
++	)
++	return &WorkflowsContext{
++		FilteredListViewModel: viewModel,
++		ListContextTrait: &ListContextTrait{
++			Context: NewSimpleContext(NewBaseContext(NewBaseContextOpts{
++				View:       c.Views().Workflows,
++				WindowName: "branches",
++				Key:        WORKFLOWS_CONTEXT_KEY,
++				Kind:       types.SIDE_CONTEXT,
++				Focusable:  true,
++			})),
++			ListRenderer: ListRenderer{
++				list: viewModel,
++				getDisplayStrings: func(_ int, _ int) [][]string {
++					return presentation.GetWorkflowListDisplayStrings(viewModel.GetItems())
++				},
++			},
++			c: c,
++		},
++	}
++}
++
++func NewWorkflowRunsContext(c *ContextCommon) *WorkflowRunsContext {
++	viewModel := NewFilteredListViewModel(
++		func() []*models.GithubWorkflowRun { return c.Model().WorkflowRuns },
++		func(run *models.GithubWorkflowRun) []string { return []string{run.Title, run.Branch, run.Actor} },
++	)
++	return &WorkflowRunsContext{
++		FilteredListViewModel: viewModel,
++		DynamicTitleBuilder:   NewDynamicTitleBuilder(c.Tr.WorkflowRunsDynamicTitle),
++		ListContextTrait: &ListContextTrait{
++			Context: NewSimpleContext(NewBaseContext(NewBaseContextOpts{
++				View:       c.Views().WorkflowRuns,
++				WindowName: "branches",
++				Key:        WORKFLOW_RUNS_CONTEXT_KEY,
++				Kind:       types.SIDE_CONTEXT,
++				Focusable:  true,
++			})),
++			ListRenderer: ListRenderer{
++				list: viewModel,
++				getDisplayStrings: func(_ int, _ int) [][]string {
++					return presentation.GetWorkflowRunListDisplayStrings(viewModel.GetItems())
++				},
++			},
++			c: c,
++		},
++	}
++}
 diff --git a/pkg/gui/controllers.go b/pkg/gui/controllers.go
 index 39d03ef9d..62ff34509 100644
 --- a/pkg/gui/controllers.go
@@ -1567,10 +2389,10 @@ index 4b3d1c429..6175ddd52 100644
  					return nil
 diff --git a/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
 new file mode 100644
-index 000000000..f6652ec7d
+index 000000000..eec3c9b3c
 --- /dev/null
 +++ b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,231 @@
 +package helpers
 +
 +import (
@@ -1788,10 +2610,78 @@ index 000000000..f6652ec7d
 +	return self.c.Git().GitHub.SubmitPullRequestReview(&baseInfo.serviceInfo, nodeID, event, body, baseInfo.authToken)
 +}
 +
++// OnGithubBase calls f with the base GitHub repo and its token.
++func (self *RefreshHelper) OnGithubBase(f func(repo *hosting_service.ServiceInfo, token string) error) error {
++	baseInfo, err := self.requireGithubBase()
++	if err != nil {
++		return err
++	}
++	return f(&baseInfo.serviceInfo, baseInfo.authToken)
++}
++
 +func (self *RefreshHelper) resetOpenPullRequestsLoaded() {
 +	self.openPullRequestsMutex.Lock()
 +	defer self.openPullRequestsMutex.Unlock()
 +	delete(self.openPullRequestsLoaded, self.c.Git().RepoPaths.RepoPath())
++}
+diff --git a/pkg/gui/controllers/lent_keys_controller.go b/pkg/gui/controllers/lent_keys_controller.go
+new file mode 100644
+index 000000000..3571edc10
+--- /dev/null
++++ b/pkg/gui/controllers/lent_keys_controller.go
+@@ -0,0 +1,53 @@
++package controllers
++
++import (
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++)
++
++// LentKeysController lends the keys of a side context to the main view while it is
++// focused from that context, ahead of the main view's and the global ones.
++type LentKeysController struct {
++	baseController
++	c      *ControllerCommon
++	side   types.Context
++	lender types.IController
++}
++
++var _ types.IController = &LentKeysController{}
++
++func NewLentKeysController(c *ControllerCommon, side types.Context, lender types.IController) *LentKeysController {
++	return &LentKeysController{c: c, side: side, lender: lender}
++}
++
++func (self *LentKeysController) GetKeybindings(opts types.KeybindingsOpts) []*types.Binding {
++	bindings := self.lender.GetKeybindings(opts)
++	for _, binding := range bindings {
++		disabledReason := binding.GetDisabledReason
++		binding.GetDisabledReason = func() *types.DisabledReason {
++			if !self.showingSide() {
++				return &types.DisabledReason{AllowFurtherDispatching: true}
++			}
++			if disabledReason == nil {
++				return nil
++			}
++			return disabledReason()
++		}
++		original := *binding
++		description := original.GetDescription
++		binding.DescriptionFunc = func() string {
++			if !self.showingSide() {
++				return ""
++			}
++			return description()
++		}
++	}
++	return bindings
++}
++
++func (self *LentKeysController) Context() types.Context {
++	return self.c.Contexts().Normal
++}
++
++func (self *LentKeysController) showingSide() bool {
++	return self.c.Context().CurrentSide() == self.side
 +}
 diff --git a/pkg/gui/controllers/main_view_controller.go b/pkg/gui/controllers/main_view_controller.go
 index 1ff6c52bb..c2ed37d66 100644
@@ -1821,6 +2711,68 @@ index 1ff6c52bb..c2ed37d66 100644
  		},
  		{
  			Keys:            opts.GetKeys(opts.Config.Files.FindBaseCommitForFixup),
+diff --git a/pkg/gui/controllers/poller.go b/pkg/gui/controllers/poller.go
+new file mode 100644
+index 000000000..31ac5c0ba
+--- /dev/null
++++ b/pkg/gui/controllers/poller.go
+@@ -0,0 +1,56 @@
++package controllers
++
++import (
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/gocui"
++	"github.com/jesseduffield/lazygit/pkg/utils"
++)
++
++type poller struct {
++	c        *ControllerCommon
++	interval time.Duration
++	duration time.Duration // 0 for no end
++	// Counts the polls started, so that a new one ends the one before it
++	current int
++}
++
++// newMainViewPoller is for what the main view shows. It polls for a while after that
++// loaded, whatever its state, because new workflows may start at any moment.
++func newMainViewPoller(c *ControllerCommon) *poller {
++	return &poller{c: c, interval: 2 * time.Second, duration: time.Minute}
++}
++
++// start polls while hasFocus holds. Both functions are called on the UI thread, and
++// update returns the part to run on a worker.
++func (self *poller) start(hasFocus func() bool, update func() func() error) {
++	if !hasFocus() {
++		return
++	}
++	self.current++
++	poll := self.current
++	end := time.Now().Add(self.duration)
++	repoGeneration := self.c.State().GetRepoGeneration()
++
++	var schedule func()
++	schedule = func() {
++		time.AfterFunc(self.interval, utils.SafeFunc(func() {
++			self.c.OnUIThreadBackground(func() error {
++				// A repo switch replaces the controllers, but not their pending polls
++				if self.c.State().GetRepoGeneration() != repoGeneration || self.current != poll || (self.duration > 0 && time.Now().After(end)) || !hasFocus() {
++					return nil
++				}
++				fetch := update()
++				self.c.OnWorkerBackground(func(gocui.Task) error {
++					if err := fetch(); err != nil {
++						self.c.Log.Warnf("Polling GitHub failed: %v", err)
++					}
++					schedule()
++					return nil
++				})
++				return nil
++			})
++		}))
++	}
++	schedule()
++}
 diff --git a/pkg/gui/controllers/pull_request_line_comment.go b/pkg/gui/controllers/pull_request_line_comment.go
 new file mode 100644
 index 000000000..570cddf08
@@ -1975,10 +2927,10 @@ index 000000000..570cddf08
 +}
 diff --git a/pkg/gui/controllers/pull_requests_controller.go b/pkg/gui/controllers/pull_requests_controller.go
 new file mode 100644
-index 000000000..636bc4e0d
+index 000000000..608714089
 --- /dev/null
 +++ b/pkg/gui/controllers/pull_requests_controller.go
-@@ -0,0 +1,742 @@
+@@ -0,0 +1,724 @@
 +package controllers
 +
 +import (
@@ -1998,14 +2950,7 @@ index 000000000..636bc4e0d
 +	"github.com/jesseduffield/lazygit/pkg/gui/controllers/helpers"
 +	"github.com/jesseduffield/lazygit/pkg/gui/presentation"
 +	"github.com/jesseduffield/lazygit/pkg/gui/types"
-+	"github.com/jesseduffield/lazygit/pkg/utils"
 +	"github.com/samber/lo"
-+)
-+
-+const (
-+	checksPollInterval = 2 * time.Second
-+	// Long enough for the workflows that a comment or a push starts to show up
-+	checksPollDuration = time.Minute
 +)
 +
 +type PullRequestsController struct {
@@ -2016,8 +2961,7 @@ index 000000000..636bc4e0d
 +	renderedDetails  map[int]string
 +	renderingDetails map[int]bool
 +	unfoldComments   bool
-+	// Counts the polls started, so that a new one ends the one before it
-+	checksPoll int
++	checksPoller     *poller
 +}
 +
 +var _ types.IController = &PullRequestsController{}
@@ -2037,6 +2981,7 @@ index 000000000..636bc4e0d
 +		loadingDetails:   map[int]bool{},
 +		renderedDetails:  map[int]string{},
 +		renderingDetails: map[int]bool{},
++		checksPoller:     newMainViewPoller(c),
 +	}
 +}
 +
@@ -2204,34 +3149,11 @@ index 000000000..636bc4e0d
 +	return pr != nil && pr.Number == number && self.c.Context().CurrentSide() == self.context()
 +}
 +
-+// startPollingChecks updates the checks of a pull request for a while, whatever
-+// their state, because new workflows may start at any moment.
 +func (self *PullRequestsController) startPollingChecks(number int) {
-+	if !self.hasFocus(number) {
-+		return
-+	}
-+	self.checksPoll++
-+	self.scheduleChecksPoll(number, self.checksPoll, time.Now().Add(checksPollDuration), self.c.State().GetRepoGeneration())
-+}
-+
-+func (self *PullRequestsController) scheduleChecksPoll(number int, poll int, end time.Time, repoGeneration int) {
-+	time.AfterFunc(checksPollInterval, utils.SafeFunc(func() {
-+		self.c.OnUIThreadBackground(func() error {
-+			// A repo switch replaces this controller, but not its pending poll
-+			if self.c.State().GetRepoGeneration() != repoGeneration || self.checksPoll != poll || time.Now().After(end) || !self.hasFocus(number) {
-+				return nil
-+			}
-+			update := self.updateChecks(number)
-+			self.c.OnWorkerBackground(func(gocui.Task) error {
-+				if err := update(); err != nil {
-+					self.c.Log.Warnf("Fetching pull request checks failed: %v", err)
-+				}
-+				self.scheduleChecksPoll(number, poll, end, repoGeneration)
-+				return nil
-+			})
-+			return nil
-+		})
-+	}))
++	self.checksPoller.start(
++		func() bool { return self.hasFocus(number) },
++		func() func() error { return self.updateChecks(number) },
++	)
 +}
 +
 +func (self *PullRequestsController) refreshChecks(pr *models.GithubPullRequest) error {
@@ -2299,19 +3221,25 @@ index 000000000..636bc4e0d
 +}
 +
 +func (self *PullRequestsController) renderDetails(d *models.GithubPullRequestDetails, width int, unfold bool) string {
++	markdown := presentation.FormatPullRequestDetailsMarkdown(d, unfold, self.c.UserConfig().Git.PullRequests.ProgressStyle)
++	return presentation.IndentPullRequestReplies(renderMarkdown(self.c, presentation.PullRequestHTMLToMarkdown(markdown, unfold), width))
++}
++
++// renderMarkdown returns "" when leaf is missing or fails.
++func renderMarkdown(c *ControllerCommon, markdown string, width int) string {
 +	if _, err := exec.LookPath("leaf"); err != nil {
 +		return ""
 +	}
 +	// 4 columns stay free for IndentPullRequestReplies
 +	args := []string{"leaf", "--inline", "ansi:" + strconv.Itoa(max(width-4, 40))}
-+	if theme := self.c.UserConfig().Git.PullRequests.Style; theme != "" {
++	if theme := c.UserConfig().Git.PullRequests.Style; theme != "" {
 +		args = append(args, "--theme", theme)
 +	}
-+	out, err := self.c.OS().Cmd.New(args).SetStdin(presentation.PullRequestHTMLToMarkdown(presentation.FormatPullRequestDetailsMarkdown(d, unfold, self.c.UserConfig().Git.PullRequests.ProgressStyle), unfold)).DontLog().RunWithOutput()
++	out, err := c.OS().Cmd.New(args).SetStdin(markdown).DontLog().RunWithOutput()
 +	if err != nil {
 +		return ""
 +	}
-+	return presentation.IndentPullRequestReplies(out)
++	return out
 +}
 +
 +func (self *PullRequestsController) loadDetails(number int) {
@@ -2452,6 +3380,16 @@ index 000000000..636bc4e0d
 +
 +// commentInEditor edits the file in $EDITOR and sends its content.
 +func commentInEditor(c *ControllerCommon, path string, send func(body string) error) error {
++	return editFile(c, path, func(text string) error {
++		if text == "" {
++			return nil
++		}
++		return send(text)
++	})
++}
++
++// editFile edits a temporary file in $EDITOR, removes it and passes on its trimmed content.
++func editFile(c *ControllerCommon, path string, onDone func(text string) error) error {
 +	if err := c.Helpers().Files.EditFileAtLineAndWait(path, 1); err != nil {
 +		return err
 +	}
@@ -2460,11 +3398,7 @@ index 000000000..636bc4e0d
 +		return err
 +	}
 +	_ = os.Remove(path)
-+	text := strings.TrimSpace(string(data))
-+	if text == "" {
-+		return nil
-+	}
-+	return send(text)
++	return onDone(strings.TrimSpace(string(data)))
 +}
 +
 +func newCommentFile(c *ControllerCommon) (string, error) {
@@ -2721,64 +3655,994 @@ index 000000000..636bc4e0d
 +func (self *PullRequestsController) context() *context.PullRequestsContext {
 +	return self.c.Contexts().PullRequests
 +}
-diff --git a/pkg/gui/controllers/pull_requests_main_view_controller.go b/pkg/gui/controllers/pull_requests_main_view_controller.go
+diff --git a/pkg/gui/controllers/pull_requests_tab_controller.go b/pkg/gui/controllers/pull_requests_tab_controller.go
 new file mode 100644
-index 000000000..d585ae65f
+index 000000000..4bbef3022
 --- /dev/null
-+++ b/pkg/gui/controllers/pull_requests_main_view_controller.go
-@@ -0,0 +1,52 @@
++++ b/pkg/gui/controllers/pull_requests_tab_controller.go
+@@ -0,0 +1,79 @@
 +package controllers
 +
 +import (
 +	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/samber/lo"
 +)
 +
-+// PullRequestsMainViewController lends the pull requests tab's keys to the main view
-+// while it is focused from that tab, ahead of the main view's and the global ones.
-+type PullRequestsMainViewController struct {
++// PullRequestsTabController is for the lists in the two halves of the pull requests
++// tab. It does nothing while another panel shows its commits or files.
++type PullRequestsTabController struct {
 +	baseController
-+	c            *ControllerCommon
-+	pullRequests *PullRequestsController
++	c         *ControllerCommon
++	context   types.Context
++	workflows *WorkflowsController
 +}
 +
-+var _ types.IController = &PullRequestsMainViewController{}
++var _ types.IController = &PullRequestsTabController{}
 +
-+func NewPullRequestsMainViewController(c *ControllerCommon, pullRequests *PullRequestsController) *PullRequestsMainViewController {
-+	return &PullRequestsMainViewController{c: c, pullRequests: pullRequests}
++func NewPullRequestsTabController(c *ControllerCommon, context types.Context, workflows *WorkflowsController) *PullRequestsTabController {
++	return &PullRequestsTabController{c: c, context: context, workflows: workflows}
 +}
 +
-+func (self *PullRequestsMainViewController) GetKeybindings(opts types.KeybindingsOpts) []*types.Binding {
-+	bindings := self.pullRequests.GetKeybindings(opts)
-+	for _, binding := range bindings {
-+		disabledReason := binding.GetDisabledReason
-+		binding.GetDisabledReason = func() *types.DisabledReason {
-+			if !self.showingPullRequest() {
-+				return &types.DisabledReason{AllowFurtherDispatching: true}
-+			}
-+			if disabledReason == nil {
++func (self *PullRequestsTabController) GetKeybindings(opts types.KeybindingsOpts) []*types.Binding {
++	return []*types.Binding{{
++		Keys: opts.GetKeys(opts.Config.Universal.TogglePanel),
++		Handler: func() error {
++			self.c.Context().Push(self.otherHalf(), types.OnFocusOpts{})
++			return nil
++		},
++		GetDisabledReason: func() *types.DisabledReason {
++			if inPullRequestsTab(self.c, self.context) {
 +				return nil
 +			}
-+			return disabledReason()
++			return &types.DisabledReason{AllowFurtherDispatching: true}
++		},
++		DescriptionFunc: func() string {
++			return lo.Ternary(inPullRequestsTab(self.c, self.context), self.c.Tr.ToggleWorkflows, "")
++		},
++		Description: self.c.Tr.ToggleWorkflows,
++	}}
++}
++
++func inPullRequestsTab(c *ControllerCommon, context types.Context) bool {
++	contexts := c.Contexts()
++	return context == contexts.Workflows || context == contexts.WorkflowRuns || contexts.PullRequests.LeadsTo(context)
++}
++
++func (self *PullRequestsTabController) otherHalf() types.Context {
++	contexts := self.c.Contexts()
++	switch {
++	case self.context == contexts.Workflows || self.context == contexts.WorkflowRuns:
++		return contexts.PullRequests.UpperHalf()
++	case contexts.Workflows.RunsOf != 0:
++		return contexts.WorkflowRuns
++	default:
++		return contexts.Workflows
++	}
++}
++
++func (self *PullRequestsTabController) GetOnFocus() func(types.OnFocusOpts) {
++	return func(types.OnFocusOpts) {
++		contexts := self.c.Contexts()
++		if !inPullRequestsTab(self.c, self.context) {
++			return
 +		}
-+		original := *binding
-+		description := original.GetDescription
-+		binding.DescriptionFunc = func() string {
-+			if !self.showingPullRequest() {
-+				return ""
-+			}
-+			return description()
++		if contexts.PullRequests.LeadsTo(self.context) {
++			contexts.PullRequests.LastFocused = self.context
++		}
++		if self.context == contexts.Workflows {
++			contexts.Workflows.RunsOf = 0
++		}
++		self.workflows.loadOnce()
++		self.workflows.keepUpdated()
++	}
++}
++
++func (self *PullRequestsTabController) Context() types.Context {
++	return self.context
++}
+diff --git a/pkg/gui/controllers/workflow_run_view.go b/pkg/gui/controllers/workflow_run_view.go
+new file mode 100644
+index 000000000..b172dde9b
+--- /dev/null
++++ b/pkg/gui/controllers/workflow_run_view.go
+@@ -0,0 +1,356 @@
++package controllers
++
++import (
++	"fmt"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/hosting_service"
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/gocui"
++	"github.com/jesseduffield/lazygit/pkg/gui/presentation"
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/jesseduffield/lazygit/pkg/utils"
++	"github.com/samber/lo"
++	"golang.org/x/sync/errgroup"
++)
++
++// runTarget is what the main view shows: a run, or the latest run of a workflow
++// when runID is 0.
++type runTarget struct {
++	workflowID int64
++	runID      int64
++}
++
++// WorkflowRunView shows a run in the main view, for both the workflows and their
++// runs. Its fields belong to the UI thread.
++type WorkflowRunView struct {
++	c *ControllerCommon
++	// A nil run means that the workflow never ran
++	runs     map[runTarget]*models.GithubWorkflowRun
++	rendered map[runTarget]string
++	loading  map[runTarget]bool
++	unfold   bool
++	poller   *poller
++
++	// The logs per job ID, also read by the workers. Nil when GitHub has none.
++	logs        *utils.ThreadSafeMap[int64, []models.GithubStepLog]
++	loadingLogs map[int64]bool
++}
++
++func NewWorkflowRunView(c *ControllerCommon) *WorkflowRunView {
++	return &WorkflowRunView{
++		c:        c,
++		runs:     map[runTarget]*models.GithubWorkflowRun{},
++		rendered: map[runTarget]string{},
++		loading:  map[runTarget]bool{},
++		poller:   newMainViewPoller(c),
++
++		logs:        utils.NewThreadSafeMap[int64, []models.GithubStepLog](),
++		loadingLogs: map[int64]bool{},
++	}
++}
++
++// target returns what the focused panel has selected.
++func (self *WorkflowRunView) target() (runTarget, bool) {
++	contexts := self.c.Contexts()
++	switch self.c.Context().CurrentSide() {
++	case contexts.Workflows:
++		if workflow := contexts.Workflows.GetSelected(); workflow != nil {
++			return runTarget{workflowID: workflow.Id}, true
++		}
++	case contexts.WorkflowRuns:
++		if run := contexts.WorkflowRuns.GetSelected(); run != nil {
++			return runTarget{workflowID: run.WorkflowId, runID: run.Id}, true
 +		}
 +	}
-+	return bindings
++	return runTarget{}, false
 +}
 +
-+func (self *PullRequestsMainViewController) Context() types.Context {
-+	return self.c.Contexts().Normal
++func (self *WorkflowRunView) hasFocus(target runTarget) bool {
++	current, ok := self.target()
++	return ok && current == target
 +}
 +
-+func (self *PullRequestsMainViewController) showingPullRequest() bool {
-+	return self.c.Context().CurrentSide() == self.c.Contexts().PullRequests
++func (self *WorkflowRunView) showInMain(task types.UpdateTask) {
++	self.c.RenderToMainViews(types.RefreshMainOpts{
++		Pair: self.c.MainViewPairs().Normal,
++		Main: &types.ViewUpdateOpts{Title: self.c.Tr.WorkflowRunTitle, Task: task},
++	})
 +}
++
++func (self *WorkflowRunView) show(noSelection string) {
++	target, ok := self.target()
++	if !ok {
++		self.showInMain(types.NewRenderStringTask(noSelection))
++		return
++	}
++	if rendered, ok := self.rendered[target]; ok {
++		self.showInMain(types.NewRenderStringTask(rendered))
++		self.catchUp(target)
++		return
++	}
++	self.showInMain(types.NewRenderStringTask(self.c.Tr.LoadingPullRequestDetails))
++	if self.loading[target] {
++		return
++	}
++	self.loading[target] = true
++	update := self.update(target)
++	self.c.OnWorker(func(gocui.Task) error {
++		err := update()
++		self.c.OnUIThread(func() error {
++			delete(self.loading, target)
++			if err != nil {
++				if self.hasFocus(target) {
++					self.showInMain(types.NewRenderStringTask(err.Error()))
++				}
++				return nil
++			}
++			self.poll(target)
++			return nil
++		})
++		return nil
++	})
++}
++
++func (self *WorkflowRunView) poll(target runTarget) {
++	self.poller.start(
++		func() bool { return self.hasFocus(target) },
++		func() func() error { return self.update(target) },
++	)
++}
++
++// update returns the function that fetches and shows the run, to run on a worker.
++func (self *WorkflowRunView) update(target runTarget) func() error {
++	width := self.c.Views().Main.InnerWidth()
++	unfold := self.unfold
++	git := self.c.Git()
++
++	return func() error {
++		var run *models.GithubWorkflowRun
++		if err := self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) (err error) {
++			run, err = git.GitHub.FetchWorkflowRun(repo, target.workflowID, target.runID, token)
++			return err
++		}); err != nil {
++			return err
++		}
++		rendered := self.render(run, width, unfold)
++		self.c.OnUIThreadBackground(func() error {
++			if self.c.Git() != git {
++				return nil
++			}
++			self.runs[target] = run
++			self.updateLists(run)
++			if self.unfold != unfold {
++				return self.rerender(target)
++			}
++			self.store(target, rendered)
++			self.loadLogs(target)
++			return nil
++		})
++		return nil
++	}
++}
++
++// catchUp updates the run in the main view when the lists know a newer state of it.
++func (self *WorkflowRunView) catchUp(target runTarget) {
++	shown, loaded := self.runs[target]
++	if !loaded {
++		return
++	}
++	self.loadLogs(target)
++
++	listed := self.c.Contexts().WorkflowRuns.GetSelected()
++	if target.runID == 0 {
++		listed = self.c.Contexts().Workflows.GetSelected().Latest
++	}
++	if listed == nil || (shown != nil && shown.Id == listed.Id && shown.Attempt == listed.Attempt && shown.Status == listed.Status && shown.Finished()) {
++		return
++	}
++	update := self.update(target)
++	self.c.OnWorkerBackground(func(gocui.Task) error {
++		if err := update(); err != nil {
++			self.c.Log.Warnf("Updating a workflow run failed: %v", err)
++		}
++		return nil
++	})
++}
++
++// loadLogs fetches the logs of the finished jobs that are not known yet.
++func (self *WorkflowRunView) loadLogs(target runTarget) {
++	run := self.runs[target]
++	if run == nil || !self.hasFocus(target) {
++		return
++	}
++	jobs := lo.Filter(run.Jobs, func(job models.GithubWorkflowJob, _ int) bool {
++		return job.Finished() && len(job.Steps) > 0 && !self.logs.Has(job.Id) && !self.loadingLogs[job.Id]
++	})
++	if len(jobs) == 0 {
++		return
++	}
++	for _, job := range jobs {
++		self.loadingLogs[job.Id] = true
++	}
++
++	git := self.c.Git()
++	self.c.OnWorkerBackground(func(gocui.Task) error {
++		err := self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) error {
++			var group errgroup.Group
++			group.SetLimit(5)
++			for _, job := range jobs {
++				group.Go(utils.SafeFuncWithError(func() error {
++					logs, err := git.GitHub.FetchJobLog(repo, job, token)
++					// The log of a job that just ended may take a moment, and an old one has expired
++					if err == nil || time.Since(job.CompletedAt) > 2*time.Minute {
++						self.logs.Set(job.Id, logs)
++					}
++					return err
++				}))
++			}
++			return group.Wait()
++		})
++		if err != nil {
++			self.c.Log.Warnf("Fetching the log of a job failed: %v", err)
++		}
++		self.c.OnUIThreadBackground(func() error {
++			for _, job := range jobs {
++				delete(self.loadingLogs, job.Id)
++			}
++			if self.c.Git() != git {
++				return nil
++			}
++			return self.rerender(target)
++		})
++		return nil
++	})
++}
++
++func (self *WorkflowRunView) store(target runTarget, rendered string) {
++	_, shown := self.rendered[target]
++	self.rendered[target] = rendered
++	if self.hasFocus(target) {
++		self.showInMain(lo.Ternary[types.UpdateTask](shown, types.NewRenderStringWithoutScrollTask(rendered), types.NewRenderStringTask(rendered)))
++	}
++}
++
++func (self *WorkflowRunView) render(run *models.GithubWorkflowRun, width int, unfold bool) string {
++	if run == nil {
++		return self.c.Tr.NoWorkflowRuns
++	}
++	markdown := presentation.FormatWorkflowRunMarkdown(run, unfold, self.c.UserConfig().Git.PullRequests.ProgressStyle)
++	details := lo.CoalesceOrEmpty(renderMarkdown(self.c, markdown, width), markdown)
++	logs := presentation.FormatWorkflowLogs(run, self.logs.Get, unfold, self.c.Tr)
++	return presentation.GrayOutSkippedJobs(details) + "\n" + logs
++}
++
++func (self *WorkflowRunView) rerender(target runTarget) error {
++	run := self.runs[target]
++	width := self.c.Views().Main.InnerWidth()
++	unfold := self.unfold
++	self.c.OnWorker(func(gocui.Task) error {
++		rendered := self.render(run, width, unfold)
++		self.c.OnUIThread(func() error {
++			if self.unfold == unfold && self.runs[target] == run {
++				self.store(target, rendered)
++			}
++			return nil
++		})
++		return nil
++	})
++	return nil
++}
++
++// updateLists shows the new state of a run in the lists too. Only their rows are
++// drawn again, because a full refresh would scroll the main view to its top.
++func (self *WorkflowRunView) updateLists(run *models.GithubWorkflowRun) {
++	if run == nil {
++		return
++	}
++	model := self.c.Model()
++	for _, workflow := range model.Workflows {
++		if workflow.Id == run.WorkflowId && (workflow.Latest == nil || workflow.Latest.Id <= run.Id) {
++			workflow.Latest = run
++		}
++	}
++	for i, r := range model.WorkflowRuns {
++		if r.Id == run.Id {
++			model.WorkflowRuns[i] = run
++		}
++	}
++	self.c.Contexts().Workflows.HandleRender()
++	self.c.Contexts().WorkflowRuns.HandleRender()
++}
++
++func (self *WorkflowRunView) toggleFolds() error {
++	self.unfold = !self.unfold
++	target, ok := self.target()
++	shown := self.rendered[target]
++	self.rendered = map[runTarget]string{}
++	if _, loaded := self.runs[target]; !ok || !loaded {
++		return nil
++	}
++	self.rendered[target] = shown
++	return self.rerender(target)
++}
++
++func (self *WorkflowRunView) refresh(target runTarget) error {
++	update := self.update(target)
++	self.poll(target)
++	return self.c.WithWaitingStatus(self.c.Tr.FetchingWorkflowRuns, func(gocui.Task) error { return update() })
++}
++
++func (self *WorkflowRunView) finished(run *models.GithubWorkflowRun) *types.DisabledReason {
++	if run == nil {
++		return &types.DisabledReason{Text: self.c.Tr.NoWorkflowRuns}
++	}
++	if !run.Finished() {
++		return &types.DisabledReason{Text: self.c.Tr.WorkflowRunNotFinished}
++	}
++	return nil
++}
++
++func (self *WorkflowRunView) unfinished(run *models.GithubWorkflowRun) *types.DisabledReason {
++	if run == nil {
++		return &types.DisabledReason{Text: self.c.Tr.NoWorkflowRuns}
++	}
++	if run.Finished() {
++		return &types.DisabledReason{Text: self.c.Tr.WorkflowRunFinished}
++	}
++	return nil
++}
++
++func (self *WorkflowRunView) cancel(target runTarget, run *models.GithubWorkflowRun) error {
++	return self.confirmChange(target, run, "cancel", self.c.Tr.CancelWorkflowRun, fmt.Sprintf(self.c.Tr.ConfirmCancelWorkflowRun, run.Number, run.Name))
++}
++
++func (self *WorkflowRunView) confirmChange(target runTarget, run *models.GithubWorkflowRun, action string, title string, prompt string) error {
++	self.c.Confirm(types.ConfirmOpts{
++		Title:  title,
++		Prompt: prompt,
++		HandleConfirm: func() error {
++			self.c.LogAction(title)
++			return self.c.WithWaitingStatus(self.c.Tr.ChangingWorkflowRun, func(gocui.Task) error {
++				if err := self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) error {
++					return self.c.Git().GitHub.ChangeWorkflowRun(repo, run.Id, action, token)
++				}); err != nil {
++					return err
++				}
++				self.c.OnUIThread(func() error {
++					self.c.Toast(self.c.Tr.WorkflowRunChanged)
++					self.poll(target)
++					return nil
++				})
++				return nil
++			})
++		},
++	})
++	return nil
++}
++
++func (self *WorkflowRunView) confirmOpenInBrowser(name string, url string) error {
++	self.c.Confirm(types.ConfirmOpts{
++		Title:         self.c.Tr.OpenWorkflowInBrowser,
++		Prompt:        fmt.Sprintf(self.c.Tr.ConfirmOpenWorkflow, name),
++		HandleConfirm: func() error { return self.c.OS().OpenLink(url) },
++	})
++	return nil
++}
+diff --git a/pkg/gui/controllers/workflow_runs_controller.go b/pkg/gui/controllers/workflow_runs_controller.go
+new file mode 100644
+index 000000000..6f9d95671
+--- /dev/null
++++ b/pkg/gui/controllers/workflow_runs_controller.go
+@@ -0,0 +1,101 @@
++package controllers
++
++import (
++	"fmt"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/samber/lo"
++)
++
++type WorkflowRunsController struct {
++	baseController
++	*ListControllerTrait[*models.GithubWorkflowRun]
++	c    *ControllerCommon
++	view *WorkflowRunView
++}
++
++var _ types.IController = &WorkflowRunsController{}
++
++func NewWorkflowRunsController(c *ControllerCommon, view *WorkflowRunView) *WorkflowRunsController {
++	context := c.Contexts().WorkflowRuns
++	return &WorkflowRunsController{
++		ListControllerTrait: NewListControllerTrait(c, context, context.GetSelected, context.GetSelectedItems),
++		c:                   c,
++		view:                view,
++	}
++}
++
++func (self *WorkflowRunsController) GetKeybindings(opts types.KeybindingsOpts) []*types.Binding {
++	return []*types.Binding{
++		{
++			Keys:              opts.GetKeys(opts.Config.Universal.New),
++			Handler:           self.withItem(self.rerun),
++			GetDisabledReason: self.require(self.singleItemSelected(self.view.finished)),
++			Description:       self.c.Tr.RerunWorkflow,
++			OpensMenu:         true,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Universal.Remove),
++			Handler: self.withItem(func(run *models.GithubWorkflowRun) error {
++				return self.view.cancel(targetOf(run), run)
++			}),
++			GetDisabledReason: self.require(self.singleItemSelected(self.view.unfinished)),
++			Description:       self.c.Tr.CancelWorkflowRun,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys:              opts.GetKeys(opts.Config.Files.RefreshFiles),
++			Handler:           self.withItem(func(run *models.GithubWorkflowRun) error { return self.view.refresh(targetOf(run)) }),
++			GetDisabledReason: self.require(self.singleItemSelected()),
++			Description:       self.c.Tr.RefreshWorkflowRun,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Branches.FastForward),
++			Handler: func() error {
++				return fetchWorkflowRuns(self.c, self.c.Contexts().Workflows.RunsOf, func() {})
++			},
++			Description:     self.c.Tr.RefreshWorkflowRuns,
++			DisplayOnScreen: true,
++		},
++		{
++			Keys:        opts.GetKeys(opts.Config.Files.ExpandAll),
++			Handler:     self.view.toggleFolds,
++			Description: self.c.Tr.ToggleWorkflowSteps,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Branches.CreatePullRequest),
++			Handler: self.withItem(func(run *models.GithubWorkflowRun) error {
++				return self.view.confirmOpenInBrowser(fmt.Sprintf("%s #%d", run.Name, run.Number), run.Url)
++			}),
++			GetDisabledReason: self.require(self.singleItemSelected()),
++			Description:       self.c.Tr.OpenWorkflowInBrowser,
++			DisplayOnScreen:   true,
++		},
++	}
++}
++
++func targetOf(run *models.GithubWorkflowRun) runTarget {
++	return runTarget{workflowID: run.WorkflowId, runID: run.Id}
++}
++
++func (self *WorkflowRunsController) GetOnRenderToMain() func() {
++	return func() { self.view.show(self.c.Tr.NoWorkflowRuns) }
++}
++
++func (self *WorkflowRunsController) rerun(run *models.GithubWorkflowRun) error {
++	item := func(label string, action string) *types.MenuItem {
++		return &types.MenuItem{Label: label, OnPress: func() error {
++			prompt := fmt.Sprintf(self.c.Tr.ConfirmRerunWorkflow, label, run.Number, run.Name)
++			return self.view.confirmChange(targetOf(run), run, action, self.c.Tr.RerunWorkflow, prompt)
++		}}
++	}
++	failed := item(self.c.Tr.RerunFailedJobs, "rerun-failed-jobs")
++	failed.DisabledReason = lo.Ternary(run.Failed(), nil, &types.DisabledReason{Text: self.c.Tr.WorkflowRunNotFailed})
++	return self.c.Menu(types.CreateMenuOptions{
++		Title: self.c.Tr.RerunWorkflow,
++		Items: []*types.MenuItem{failed, item(self.c.Tr.RerunAllJobs, "rerun")},
++	})
++}
+diff --git a/pkg/gui/controllers/workflows_controller.go b/pkg/gui/controllers/workflows_controller.go
+new file mode 100644
+index 000000000..3c34d1b2e
+--- /dev/null
++++ b/pkg/gui/controllers/workflows_controller.go
+@@ -0,0 +1,376 @@
++package controllers
++
++import (
++	"fmt"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/hosting_service"
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/gocui"
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/samber/lo"
++)
++
++const (
++	workflowRunCount      = 50
++	workflowsPollInterval = 10 * time.Second
++)
++
++type WorkflowsController struct {
++	baseController
++	*ListControllerTrait[*models.GithubWorkflow]
++	c      *ControllerCommon
++	view   *WorkflowRunView
++	loaded bool
++	poller *poller
++}
++
++var _ types.IController = &WorkflowsController{}
++
++func NewWorkflowsController(c *ControllerCommon, view *WorkflowRunView) *WorkflowsController {
++	context := c.Contexts().Workflows
++	return &WorkflowsController{
++		ListControllerTrait: NewListControllerTrait(c, context, context.GetSelected, context.GetSelectedItems),
++		c:                   c,
++		view:                view,
++		poller:              &poller{c: c, interval: workflowsPollInterval},
++	}
++}
++
++func (self *WorkflowsController) GetKeybindings(opts types.KeybindingsOpts) []*types.Binding {
++	return []*types.Binding{
++		{
++			Keys:              opts.GetKeys(opts.Config.Universal.GoInto),
++			Handler:           self.withItem(self.viewRuns),
++			GetDisabledReason: self.require(self.singleItemSelected()),
++			Description:       self.c.Tr.ViewWorkflowRuns,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys:              opts.GetKeys(opts.Config.Universal.New),
++			Handler:           self.withItem(self.start),
++			GetDisabledReason: self.require(self.singleItemSelected(self.canStart)),
++			Description:       self.c.Tr.StartWorkflow,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Universal.Remove),
++			Handler: self.withItem(func(workflow *models.GithubWorkflow) error {
++				return self.view.cancel(runTarget{workflowID: workflow.Id}, workflow.Latest)
++			}),
++			GetDisabledReason: self.require(self.singleItemSelected(func(workflow *models.GithubWorkflow) *types.DisabledReason {
++				return self.view.unfinished(workflow.Latest)
++			})),
++			Description:     self.c.Tr.CancelWorkflowRun,
++			DisplayOnScreen: true,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Files.RefreshFiles),
++			Handler: self.withItem(func(workflow *models.GithubWorkflow) error {
++				return self.view.refresh(runTarget{workflowID: workflow.Id})
++			}),
++			GetDisabledReason: self.require(self.singleItemSelected()),
++			Description:       self.c.Tr.RefreshWorkflowRun,
++			DisplayOnScreen:   true,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Branches.FastForward),
++			Handler: func() error {
++				return self.c.WithWaitingStatus(self.c.Tr.FetchingWorkflows, func(gocui.Task) error { return self.load() })
++			},
++			Description:     self.c.Tr.RefreshWorkflows,
++			DisplayOnScreen: true,
++		},
++		{
++			Keys:        opts.GetKeys(opts.Config.Files.ExpandAll),
++			Handler:     self.view.toggleFolds,
++			Description: self.c.Tr.ToggleWorkflowSteps,
++		},
++		{
++			Keys: opts.GetKeys(opts.Config.Branches.CreatePullRequest),
++			Handler: self.withItem(func(workflow *models.GithubWorkflow) error {
++				return self.view.confirmOpenInBrowser(workflow.Name, workflow.Url)
++			}),
++			GetDisabledReason: self.require(self.singleItemSelected()),
++			Description:       self.c.Tr.OpenWorkflowInBrowser,
++			DisplayOnScreen:   true,
++		},
++	}
++}
++
++func (self *WorkflowsController) GetOnRenderToMain() func() {
++	return func() { self.view.show(self.c.Tr.NoWorkflows) }
++}
++
++// loadOnce fetches the workflows the first time the tab is focused, and again
++// after a failure.
++func (self *WorkflowsController) loadOnce() {
++	if self.loaded || !self.c.UserConfig().Git.PullRequests.Enabled {
++		return
++	}
++	self.loaded = true
++	self.c.OnWorker(func(gocui.Task) error {
++		if err := self.load(); err != nil {
++			self.c.OnUIThread(func() error {
++				self.loaded = false
++				self.c.LogAction(fmt.Sprintf("Error fetching workflows from GitHub: %s", err.Error()))
++				return nil
++			})
++		}
++		return nil
++	})
++}
++
++func (self *WorkflowsController) load() error {
++	git := self.c.Git()
++	return self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) error {
++		workflows, err := git.GitHub.FetchWorkflows(repo, token)
++		if err != nil {
++			return err
++		}
++		self.c.OnUIThread(func() error {
++			if self.c.Git() == git {
++				self.c.Model().Workflows = workflows
++				self.c.Helpers().Search.ReApplyFilter(self.c.Contexts().Workflows)
++				self.c.PostRefreshUpdate(self.c.Contexts().Workflows)
++			}
++			return nil
++		})
++		return nil
++	})
++}
++
++// keepUpdated refreshes the state of the workflows and their runs while the tab has the focus.
++func (self *WorkflowsController) keepUpdated() {
++	self.poller.start(func() bool {
++		return inPullRequestsTab(self.c, self.c.Context().CurrentSide())
++	}, self.update)
++}
++
++func (self *WorkflowsController) update() func() error {
++	git := self.c.Git()
++	runsOf := self.c.Contexts().Workflows.RunsOf
++	running := lo.FilterMap(self.c.Model().Workflows, func(w *models.GithubWorkflow, _ int) (int64, bool) {
++		return w.Id, w.Latest != nil && !w.Latest.Finished()
++	})
++	if len(self.c.Model().Workflows) == 0 {
++		return func() error { return nil }
++	}
++
++	return func() error {
++		return self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) error {
++			latest, err := git.GitHub.FetchLatestRuns(repo, running, token)
++			if err != nil {
++				return err
++			}
++			var runs []*models.GithubWorkflowRun
++			if runsOf != 0 {
++				if runs, err = git.GitHub.FetchWorkflowRuns(repo, runsOf, workflowRunCount, token); err != nil {
++					return err
++				}
++			}
++			self.c.OnUIThreadBackground(func() error {
++				if self.c.Git() == git {
++					self.showUpdate(latest, runsOf, runs)
++				}
++				return nil
++			})
++			return nil
++		})
++	}
++}
++
++func (self *WorkflowsController) showUpdate(latest map[int64]*models.GithubWorkflowRun, runsOf int64, runs []*models.GithubWorkflowRun) {
++	contexts := self.c.Contexts()
++	before, hadTarget := self.view.target()
++
++	for _, workflow := range self.c.Model().Workflows {
++		if run := latest[workflow.Id]; run != nil && (workflow.Latest == nil || workflow.Latest.Id <= run.Id) {
++			workflow.Latest = run
++		}
++	}
++	contexts.Workflows.HandleRender()
++
++	list := contexts.WorkflowRuns
++	// New runs move the rows, so a selected range has to wait
++	if runsOf != 0 && runsOf == contexts.Workflows.RunsOf && !list.IsSelectingRange() {
++		selected := list.GetSelectedItemId()
++		self.c.Model().WorkflowRuns = runs
++		self.c.Helpers().Search.ReApplyFilter(list)
++		if _, i, ok := lo.FindIndexOf(list.GetItems(), func(run *models.GithubWorkflowRun) bool { return run.ID() == selected }); ok {
++			list.SetSelection(i)
++		}
++		list.HandleRender()
++		list.FocusLine(false)
++	}
++
++	after, hasTarget := self.view.target()
++	switch {
++	case !hadTarget && !hasTarget:
++		// The main view belongs to another panel, e.g. to the pull requests
++	case after == before:
++		self.view.catchUp(after)
++	default:
++		self.view.show(self.c.Tr.NoWorkflowRuns)
++	}
++}
++
++func (self *WorkflowsController) viewRuns(workflow *models.GithubWorkflow) error {
++	return fetchWorkflowRuns(self.c, workflow.Id, func() {
++		runs := self.c.Contexts().WorkflowRuns
++		runs.ClearFilter()
++		runs.SetSelection(0)
++		runs.SetTitleRef(workflow.Name)
++		runs.SetParentContext(self.c.Contexts().Workflows)
++		self.c.Contexts().Workflows.RunsOf = workflow.Id
++		self.c.Context().Push(runs, types.OnFocusOpts{})
++	})
++}
++
++// fetchWorkflowRuns fills the list of runs, and then calls onDone on the UI thread.
++func fetchWorkflowRuns(c *ControllerCommon, workflowID int64, onDone func()) error {
++	git := c.Git()
++	return c.WithWaitingStatus(c.Tr.FetchingWorkflowRuns, func(gocui.Task) error {
++		return c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) error {
++			runs, err := git.GitHub.FetchWorkflowRuns(repo, workflowID, workflowRunCount, token)
++			if err != nil {
++				return err
++			}
++			c.OnUIThread(func() error {
++				if c.Git() == git {
++					c.Model().WorkflowRuns = runs
++					onDone()
++					c.Helpers().Search.ReApplyFilter(c.Contexts().WorkflowRuns)
++					c.PostRefreshUpdate(c.Contexts().WorkflowRuns)
++				}
++				return nil
++			})
++			return nil
++		})
++	})
++}
++
++func (self *WorkflowsController) canStart(workflow *models.GithubWorkflow) *types.DisabledReason {
++	if !strings.HasPrefix(workflow.Path, ".github/") {
++		return &types.DisabledReason{Text: self.c.Tr.WorkflowNotStartable}
++	}
++	if workflow.Disabled {
++		return &types.DisabledReason{Text: self.c.Tr.WorkflowDisabled}
++	}
++	return nil
++}
++
++func (self *WorkflowsController) start(workflow *models.GithubWorkflow) error {
++	remote, _, err := self.c.Helpers().Refresh.GithubBase()
++	if err != nil {
++		return err
++	}
++	self.c.Prompt(types.PromptOpts{
++		Title:               fmt.Sprintf(self.c.Tr.StartWorkflowBranch, workflow.Name),
++		InitialContent:      self.c.Model().CheckedOutBranch,
++		FindSuggestionsFunc: self.c.Helpers().Suggestions.GetRemoteBranchesForRemoteSuggestionsFunc(remote.Name),
++		HandleConfirm: func(branch string) error {
++			return self.c.WithWaitingStatus(self.c.Tr.ReadingWorkflowInputs, func(gocui.Task) error {
++				var inputs []models.GithubWorkflowInput
++				if err := self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) (err error) {
++					inputs, err = self.c.Git().GitHub.FetchWorkflowInputs(repo, workflow.Path, branch, token)
++					return err
++				}); err != nil {
++					return err
++				}
++				self.c.OnUIThread(func() error { return self.confirmStart(workflow, branch, inputs) })
++				return nil
++			})
++		},
++	})
++	return nil
++}
++
++func (self *WorkflowsController) confirmStart(workflow *models.GithubWorkflow, branch string, inputs []models.GithubWorkflowInput) error {
++	values := map[string]string{}
++	prompt := fmt.Sprintf(self.c.Tr.ConfirmStartWorkflow, workflow.Name, branch)
++	if len(inputs) > 0 {
++		path := filepath.Join(self.c.OS().GetTempDir(), self.c.Git().RepoPaths.RepoName(), "workflow-inputs-"+time.Now().Format("20060102-150405.000000000")+".conf")
++		if err := self.c.OS().CreateFileWithContent(path, formatWorkflowInputs(inputs)); err != nil {
++			return err
++		}
++		edited := ""
++		if err := editFile(self.c, path, func(text string) error { edited = text; return nil }); err != nil {
++			return err
++		}
++		var summary string
++		values, summary = parseInputValues(edited)
++		if summary != "" {
++			prompt += "\n\n" + summary
++		}
++	}
++
++	self.c.Confirm(types.ConfirmOpts{
++		Title:  self.c.Tr.StartWorkflow,
++		Prompt: prompt,
++		HandleConfirm: func() error {
++			self.c.LogAction(self.c.Tr.StartWorkflow)
++			return self.c.WithWaitingStatus(self.c.Tr.StartingWorkflow, func(gocui.Task) error {
++				if err := self.c.Helpers().Refresh.OnGithubBase(func(repo *hosting_service.ServiceInfo, token string) error {
++					return self.c.Git().GitHub.StartWorkflow(repo, workflow.Id, branch, values, token)
++				}); err != nil {
++					return err
++				}
++				self.c.OnUIThread(func() error {
++					self.c.Toast(self.c.Tr.WorkflowStarted)
++					// The new run becomes the latest one within a few seconds
++					self.view.poll(runTarget{workflowID: workflow.Id})
++					return nil
++				})
++				return nil
++			})
++		},
++	})
++	return nil
++}
++
++// formatWorkflowInputs lists the inputs as name=value lines to edit, each below its description.
++func formatWorkflowInputs(inputs []models.GithubWorkflowInput) string {
++	blocks := make([]string, 0, len(inputs))
++	for _, input := range inputs {
++		lines := []string{}
++		if input.Description != "" {
++			lines = append(lines, "# "+strings.Join(strings.Fields(input.Description), " "))
++		}
++		if input.Required {
++			lines = append(lines, "# required")
++		}
++		options := input.Options
++		if input.Type == "boolean" {
++			options = []string{"true", "false"}
++		}
++		if len(options) > 0 {
++			lines = append(lines, "# options: "+strings.Join(options, " | "))
++		}
++		value := input.Default
++		if strings.Contains(value, "\n") {
++			lines = append(lines, "# has a default of several lines, used when left empty")
++			value = ""
++		}
++		blocks = append(blocks, strings.Join(append(lines, input.Name+"="+value), "\n"))
++	}
++	return strings.Join(blocks, "\n\n") + "\n"
++}
++
++// parseInputValues leaves empty values out, so that the workflow's own defaults
++// apply. It also returns the values as text to confirm.
++func parseInputValues(text string) (map[string]string, string) {
++	values := map[string]string{}
++	lines := []string{}
++	for _, line := range strings.Split(text, "\n") {
++		name, value, _ := strings.Cut(strings.TrimSpace(line), "=")
++		if strings.HasPrefix(name, "#") || value == "" {
++			continue
++		}
++		values[name] = value
++		lines = append(lines, name+"="+value)
++	}
++	return values, strings.Join(lines, "\n")
++}
+diff --git a/pkg/gui/controllers/workflows_controller_test.go b/pkg/gui/controllers/workflows_controller_test.go
+new file mode 100644
+index 000000000..19359c45a
+--- /dev/null
++++ b/pkg/gui/controllers/workflows_controller_test.go
+@@ -0,0 +1,22 @@
++package controllers
++
++import (
++	"testing"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestWorkflowInputsSurviveEditing(t *testing.T) {
++	text := formatWorkflowInputs([]models.GithubWorkflowInput{
++		{Name: "target", Description: "Where\n  to deploy", Type: "choice", Options: []string{"staging", "production"}, Default: "staging"},
++		{Name: "query", Default: "a=b"},
++		{Name: "note", Required: true},
++		{Name: "script", Default: "one\ntwo=2"},
++	})
++	assert.Contains(t, text, "# Where to deploy\n# options: staging | production\ntarget=staging\n")
++
++	values, summary := parseInputValues(text)
++	assert.Equal(t, map[string]string{"target": "staging", "query": "a=b"}, values)
++	assert.Equal(t, "target=staging\nquery=a=b", summary)
++}
+diff --git a/pkg/gui/layout.go b/pkg/gui/layout.go
+index ccc83b1e9..8a75e7324 100644
+--- a/pkg/gui/layout.go
++++ b/pkg/gui/layout.go
+@@ -67,7 +67,9 @@ func (gui *Gui) layout(g *gocui.Gui) error {
+ 			return nil, err
+ 		}
+ 
+-		if !ok {
++		if ok {
++			dimensionsObj = gui.layoutPullRequestsPanel(context, dimensionsObj)
++		} else {
+ 			// view not specified in dimensions object: so create the view and hide it
+ 			// making the view take up the whole space in the background in case it needs
+ 			// to render content as soon as it appears, because lazyloaded content (via a pty task)
+@@ -177,7 +179,7 @@ func (gui *Gui) layout(g *gocui.Gui) error {
+ 		// windows below it.
+ 		_, windowHasDimensions := viewDimensions[context.GetWindowName()]
+ 		view.Visible = windowHasDimensions &&
+-			gui.helpers.Window.GetViewNameForWindow(context.GetWindowName()) == context.GetViewName()
++			(gui.helpers.Window.GetViewNameForWindow(context.GetWindowName()) == context.GetViewName() || gui.showsUpperHalf(context))
+ 	}
+ 
+ 	if gui.PrevLayout.Information != informationStr {
 diff --git a/pkg/gui/presentation/pull_requests.go b/pkg/gui/presentation/pull_requests.go
 new file mode 100644
 index 000000000..3ce458c35
@@ -3532,12 +5396,300 @@ index 000000000..79ead6050
 +	}, "\n")
 +	assert.Equal(t, want, IndentPullRequestReplies(in))
 +}
+diff --git a/pkg/gui/presentation/workflows.go b/pkg/gui/presentation/workflows.go
+new file mode 100644
+index 000000000..fbb2e0480
+--- /dev/null
++++ b/pkg/gui/presentation/workflows.go
+@@ -0,0 +1,184 @@
++package presentation
++
++import (
++	"cmp"
++	"fmt"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/gui/style"
++	"github.com/jesseduffield/lazygit/pkg/i18n"
++	"github.com/jesseduffield/lazygit/pkg/theme"
++	"github.com/jesseduffield/lazygit/pkg/utils"
++	"github.com/samber/lo"
++)
++
++func GetWorkflowListDisplayStrings(workflows []*models.GithubWorkflow) [][]string {
++	return lo.Map(workflows, func(w *models.GithubWorkflow, _ int) []string {
++		// Blank: the workflow never ran
++		icon, age := "  ", ""
++		if w.Latest != nil {
++			icon = checkIcon(w.Latest.GithubCheck)
++			age = utils.UnixToTimeAgo(w.Latest.CreatedAt.Unix())
++		}
++		manual := lo.Ternary(w.Manual, "▶", " ")
++		if w.Disabled {
++			gray := style.FgBlackLighter
++			return []string{"  ", gray.Sprint(manual), gray.Sprint(w.Name), gray.Sprint(age)}
++		}
++		return []string{icon, style.FgGreen.Sprint(manual), theme.DefaultTextColor.Sprint(w.Name), style.FgCyan.Sprint(age)}
++	})
++}
++
++func GetWorkflowRunListDisplayStrings(runs []*models.GithubWorkflowRun) [][]string {
++	return lo.Map(runs, func(run *models.GithubWorkflowRun, _ int) []string {
++		if run.Status == "SKIPPED" {
++			gray := style.FgBlackLighter
++			return []string{checkIcon(run.GithubCheck), gray.Sprint(utils.UnixToTimeAgo(run.CreatedAt.Unix())), gray.Sprint(run.Title), gray.Sprint(run.Branch)}
++		}
++		return []string{
++			checkIcon(run.GithubCheck),
++			style.FgCyan.Sprint(utils.UnixToTimeAgo(run.CreatedAt.Unix())),
++			theme.DefaultTextColor.Sprint(run.Title),
++			style.FgYellow.Sprint(run.Branch),
++		}
++	})
++}
++
++func FormatWorkflowRunMarkdown(run *models.GithubWorkflowRun, unfold bool, progressStyle string) string {
++	now := time.Now()
++	facts := []string{
++		"**Status:** " + checkIcon(run.GithubCheck) + " " + run.Status,
++		"**Trigger:** " + run.Event,
++		"**Author:** @" + run.Actor,
++	}
++	if run.Attempt > 1 {
++		facts = append(facts, fmt.Sprintf("**Attempt:** %d", run.Attempt))
++	}
++	times := []string{"**Started:** " + run.CreatedAt.Local().Format("2006-01-02 15:04")}
++	if duration := checkDuration(run.GithubCheck, now); duration != "" {
++		times = append(times, "**Time:** "+duration)
++	}
++	sections := []string{
++		fmt.Sprintf("# %s #%d", mdEscape(run.Name), run.Number),
++		strings.Join(facts, " · "),
++		fmt.Sprintf("**Branch:** %s · **Commit:** %s", mdEscape(run.Branch), utils.ShortHash(run.Sha)),
++		strings.Join(times, " · "),
++		run.Url,
++	}
++	// GitHub's own workflows name their runs after the title
++	if run.Title != run.Name {
++		sections = slices.Insert(sections, 1, "**"+mdEscape(run.Title)+"**")
++	}
++
++	jobs := "## Jobs\n\n"
++	if len(run.Jobs) == 0 {
++		return strings.Join(append(sections, jobs+"_No jobs_"), "\n\n")
++	}
++	row := func(name string, c models.GithubCheck) string {
++		return fmt.Sprintf("| %s | %s | %s |", mdTableCell(name), checkIcon(c)+mdEscape(checkProgress(c, progressStyle)), checkDuration(c, now))
++	}
++	lines := []string{"| " + lo.Ternary(unfold, "▼", "▶") + " Job | Progress | Time |", "|---|---|---|"}
++	for _, job := range run.Jobs {
++		lines = append(lines, row(mdEscape(job.Name), job.GithubCheck))
++		for _, step := range job.Steps {
++			// A failed step says where to look, so it shows in a folded table too
++			if unfold || step.Failed() {
++				lines = append(lines, row("↳ "+mdEscape(step.Name), step))
++			}
++		}
++	}
++	return strings.Join(append(sections, jobs+strings.Join(lines, "\n")), "\n\n")
++}
++
++// GrayOutSkippedJobs works on leaf's output, because markdown has no colors.
++func GrayOutSkippedJobs(rendered string) string {
++	lines := strings.Split(rendered, "\n")
++	for i, line := range lines {
++		if strings.Contains(line, "➖") {
++			lines[i] = style.FgBlackLighter.Sprint(utils.Decolorise(line))
++		}
++	}
++	return strings.Join(lines, "\n")
++}
++
++const (
++	foldedLogLines       = 10
++	foldedFailedLogLines = 50
++)
++
++// FormatWorkflowLogs shows the log of each step, the newest jobs and steps first
++// and failed jobs before all others. getLogs returns false for a job whose log is
++// not loaded.
++func FormatWorkflowLogs(run *models.GithubWorkflowRun, getLogs func(jobID int64) ([]models.GithubStepLog, bool), unfold bool, tr *i18n.TranslationSet) string {
++	jobs := slices.Clone(run.Jobs)
++	slices.SortStableFunc(jobs, func(a, b models.GithubWorkflowJob) int {
++		rank := func(job models.GithubWorkflowJob) int {
++			return lo.Ternary(job.Failed(), 0, lo.Ternary(job.Finished(), 2, 1))
++		}
++		return cmp.Or(cmp.Compare(rank(a), rank(b)), b.CompletedAt.Compare(a.CompletedAt), b.StartedAt.Compare(a.StartedAt))
++	})
++	gray := style.FgBlackLighter
++	var out []string
++	for _, job := range jobs {
++		if job.Status == "SKIPPED" {
++			continue
++		}
++		out = append(out, "", checkIcon(job.GithubCheck)+" "+style.FgMagenta.SetBold().Sprint(job.Name))
++		logs, loaded := getLogs(job.Id)
++		switch {
++		case !job.Finished():
++			out = append(out, gray.Sprint(tr.JobLogNotReady))
++			continue
++		case !loaded && len(job.Steps) > 0:
++			out = append(out, gray.Sprint(tr.LoadingJobLog))
++			continue
++		case len(logs) == 0:
++			out = append(out, gray.Sprint(tr.NoJobLog))
++			continue
++		}
++
++		for i, log := range slices.Backward(logs) {
++			if i >= len(job.Steps) || len(log.Lines) == 0 {
++				continue
++			}
++			step := job.Steps[i]
++			out = append(out, "", checkIcon(step)+" "+style.FgCyan.SetBold().Sprint(step.Name))
++			lines, hidden := log.Lines, log.Dropped
++			if limit := lo.Ternary(step.Failed(), foldedFailedLogLines, foldedLogLines); !unfold && len(lines) > limit {
++				hidden += len(lines) - limit
++				lines = lines[len(lines)-limit:]
++			}
++			if hidden > 0 {
++				out = append(out, "   "+gray.Sprintf(tr.EarlierLogLines, hidden))
++			}
++			for _, line := range lines {
++				if line, ok := formatLogLine(line); ok {
++					out = append(out, "   "+line)
++				}
++			}
++		}
++	}
++	return strings.Join(out, "\n")
++}
++
++// formatLogLine shows GitHub's workflow commands in the way its web page does.
++func formatLogLine(line string) (string, bool) {
++	for prefix, color := range map[string]style.TextStyle{
++		"##[error]":   style.FgRed,
++		"##[warning]": style.FgYellow,
++		"##[debug]":   style.FgBlackLighter,
++		// No color of their own, so that they do not look like the title of a step
++		"##[command]": style.New(),
++		"##[notice]":  style.New(),
++		"[command]":   style.New(),
++		"##[group]":   style.AttrBold,
++	} {
++		if text, ok := strings.CutPrefix(line, prefix); ok {
++			return color.Sprint(text), true
++		}
++	}
++	return line, line != "##[endgroup]"
++}
+diff --git a/pkg/gui/presentation/workflows_test.go b/pkg/gui/presentation/workflows_test.go
+new file mode 100644
+index 000000000..0a7b619d4
+--- /dev/null
++++ b/pkg/gui/presentation/workflows_test.go
+@@ -0,0 +1,92 @@
++package presentation
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/jesseduffield/lazygit/pkg/commands/models"
++	"github.com/jesseduffield/lazygit/pkg/i18n"
++	"github.com/jesseduffield/lazygit/pkg/utils"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestFormatWorkflowRunMarkdownFoldsSteps(t *testing.T) {
++	run := &models.GithubWorkflowRun{
++		GithubCheck: models.GithubCheck{Name: "CI", Status: "IN_PROGRESS"},
++		Jobs: []models.GithubWorkflowJob{
++			{
++				GithubCheck: models.GithubCheck{Name: "test", Status: "FAILURE"},
++				Steps:       []models.GithubCheck{{Name: "checkout", Status: "SUCCESS"}, {Name: "run | tests", Status: "FAILURE"}},
++			},
++			{
++				GithubCheck: models.GithubCheck{Name: "build", Status: "IN_PROGRESS", StepsDone: 1, StepsTotal: 2},
++				Steps:       []models.GithubCheck{{Name: "compile", Status: "SUCCESS"}, {Name: "link", Status: "PENDING"}},
++			},
++		},
++	}
++
++	folded := FormatWorkflowRunMarkdown(run, false, "blocks")
++	assert.Contains(t, folded, "| test | ❌ |  |\n| ↳ run \\| tests | ❌ |  |\n| build | ⏳ █████░░░░░ 1/2 |  |")
++	assert.NotContains(t, folded, "checkout")
++
++	unfolded := FormatWorkflowRunMarkdown(run, true, "blocks")
++	assert.Contains(t, unfolded, "| ↳ checkout | ✅ |  |")
++	assert.Contains(t, unfolded, "| ↳ link | 🕒 |  |")
++}
++
++func TestFormatWorkflowLogs(t *testing.T) {
++	long := make([]string, 30)
++	for i := range long {
++		long[i] = fmt.Sprintf("line %d", i+1)
++	}
++	run := &models.GithubWorkflowRun{Jobs: []models.GithubWorkflowJob{
++		{Id: 1, GithubCheck: models.GithubCheck{Name: "build", Status: "SUCCESS"}, Steps: []models.GithubCheck{{Name: "compile", Status: "SUCCESS"}}},
++		{Id: 2, GithubCheck: models.GithubCheck{Name: "test", Status: "FAILURE"}, Steps: []models.GithubCheck{{Name: "unit", Status: "FAILURE"}}},
++		{Id: 3, GithubCheck: models.GithubCheck{Name: "deploy", Status: "IN_PROGRESS"}},
++		{Id: 4, GithubCheck: models.GithubCheck{Name: "notify", Status: "SKIPPED"}},
++	}}
++	logs := map[int64][]models.GithubStepLog{
++		1: {{Lines: long, Dropped: 5}},
++		2: {{Lines: []string{"##[group]Run go test", "##[endgroup]", "##[error]it broke"}}},
++	}
++	getLogs := func(id int64) ([]models.GithubStepLog, bool) {
++		l, ok := logs[id]
++		return l, ok
++	}
++
++	folded := utils.Decolorise(FormatWorkflowLogs(run, getLogs, false, i18n.EnglishTranslationSet()))
++	assert.True(t, strings.HasPrefix(folded, "\n❌ test\n\n❌ unit\n   Run go test\n   it broke\n\n⏳ deploy\nGitHub provides the log when the job ends\n\n✅ build\n\n✅ compile\n   ... 25 earlier lines\n   line 21\n"), folded)
++	assert.NotContains(t, folded, "notify")
++
++	unfolded := utils.Decolorise(FormatWorkflowLogs(run, getLogs, true, i18n.EnglishTranslationSet()))
++	assert.Contains(t, unfolded, "   ... 5 earlier lines\n   line 1\n")
++}
++
++func TestFormatWorkflowLogsNewestFirst(t *testing.T) {
++	at := func(minute int) time.Time { return time.Date(2026, 1, 1, 0, minute, 0, 0, time.UTC) }
++	job := func(name string, status string, end int) models.GithubWorkflowJob {
++		return models.GithubWorkflowJob{
++			Id:          int64(end),
++			GithubCheck: models.GithubCheck{Name: name, Status: status, CompletedAt: at(end)},
++			Steps:       []models.GithubCheck{{Name: name + "-first", Status: "SUCCESS"}, {Name: name + "-last", Status: "SUCCESS"}},
++		}
++	}
++	run := &models.GithubWorkflowRun{Jobs: []models.GithubWorkflowJob{job("old", "SUCCESS", 1), job("broken", "FAILURE", 2), job("new", "SUCCESS", 3)}}
++	getLogs := func(int64) ([]models.GithubStepLog, bool) {
++		return []models.GithubStepLog{{Lines: []string{"1", "2"}}, {Lines: []string{"3", "4"}}}, true
++	}
++
++	var got []string
++	for _, line := range strings.Split(utils.Decolorise(FormatWorkflowLogs(run, getLogs, false, i18n.EnglishTranslationSet())), "\n") {
++		if line != "" {
++			got = append(got, strings.TrimLeft(line, " ✅❌"))
++		}
++	}
++	assert.Equal(t, []string{
++		"broken", "broken-last", "3", "4", "broken-first", "1", "2",
++		"new", "new-last", "3", "4", "new-first", "1", "2",
++		"old", "old-last", "3", "4", "old-first", "1", "2",
++	}, got)
++}
 diff --git a/pkg/gui/pull_requests.go b/pkg/gui/pull_requests.go
 new file mode 100644
-index 000000000..2b47c1a06
+index 000000000..7f887ac75
 --- /dev/null
 +++ b/pkg/gui/pull_requests.go
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +package gui
 +
 +import "github.com/jesseduffield/lazygit/pkg/gui/controllers"
@@ -3556,8 +5708,9 @@ index 000000000..2b47c1a06
 +		controllers.NewSwitchToFocusedMainViewController(common, context),
 +		pullRequestsController,
 +	)
++	gui.attachWorkflowsControllers(common)
 +	controllers.AttachControllers(gui.State.Contexts.Normal,
-+		controllers.NewPullRequestsMainViewController(common, pullRequestsController),
++		controllers.NewLentKeysController(common, context, pullRequestsController),
 +	)
 +}
 diff --git a/pkg/gui/services/custom_commands/pull_request.go b/pkg/gui/services/custom_commands/pull_request.go
@@ -3616,7 +5769,7 @@ index a524d13a1..9ea674fe6 100644
  	}
  }
 diff --git a/pkg/gui/side_panels.go b/pkg/gui/side_panels.go
-index 8b327b197..7b9b5b666 100644
+index 8b327b197..5c94afd00 100644
 --- a/pkg/gui/side_panels.go
 +++ b/pkg/gui/side_panels.go
 @@ -37,6 +37,8 @@ func (gui *Gui) sidePanelTabTitles() map[string]string {
@@ -3637,53 +5790,223 @@ index 8b327b197..7b9b5b666 100644
  	}
  }
  
+@@ -134,4 +138,6 @@ func (gui *Gui) assignSidePanelWindows(contextTree *context.ContextTree) {
+ 	contextTree.RemoteBranches.SetWindowName(contextTree.Branches.GetWindowName())
+ 	contextTree.SubCommits.SetWindowName(contextTree.Branches.GetWindowName())
+ 	contextTree.CommitFiles.SetWindowName(contextTree.LocalCommits.GetWindowName())
++	contextTree.Workflows.SetWindowName(contextTree.PullRequests.GetWindowName())
++	contextTree.WorkflowRuns.SetWindowName(contextTree.PullRequests.GetWindowName())
+ }
 diff --git a/pkg/gui/types/common.go b/pkg/gui/types/common.go
-index 7665e96e6..559cfc62c 100644
+index 7665e96e6..d95d3249b 100644
 --- a/pkg/gui/types/common.go
 +++ b/pkg/gui/types/common.go
-@@ -371,6 +371,10 @@ type Model struct {
+@@ -371,6 +371,12 @@ type Model struct {
  	PullRequests    []*models.GithubPullRequest
  	PullRequestsMap map[string]*models.GithubPullRequest
  
 +	// Open PRs of the base repo, shown in the pull requests tab
 +	OpenPullRequests   []*models.GithubPullRequest
 +	PullRequestDetails map[int]*models.GithubPullRequestDetails // Cached per PR number; filled lazily when a PR is selected
++	Workflows          []*models.GithubWorkflow
++	WorkflowRuns       []*models.GithubWorkflowRun // Of the workflow that was entered last
 +
  	// FilteredReflogCommits are the ones that appear in the reflog panel.
  	// When in filtering mode we only include the ones that match the given path
  	FilteredReflogCommits []*models.Commit
 diff --git a/pkg/gui/types/views.go b/pkg/gui/types/views.go
-index 2dff6c2cb..341874c75 100644
+index 2dff6c2cb..9aeb51caf 100644
 --- a/pkg/gui/types/views.go
 +++ b/pkg/gui/types/views.go
-@@ -10,6 +10,7 @@ type Views struct {
+@@ -10,6 +10,9 @@ type Views struct {
  	Remotes        *gocui.View
  	Worktrees      *gocui.View
  	Tags           *gocui.View
 +	PullRequests   *gocui.View
++	Workflows      *gocui.View
++	WorkflowRuns   *gocui.View
  	RemoteBranches *gocui.View
  	ReflogCommits  *gocui.View
  	Commits        *gocui.View
+diff --git a/pkg/gui/view_helpers.go b/pkg/gui/view_helpers.go
+index ff1cb1073..b2150e522 100644
+--- a/pkg/gui/view_helpers.go
++++ b/pkg/gui/view_helpers.go
+@@ -131,6 +131,9 @@ func (gui *Gui) handlePrevTab() error {
+ func getTabbedView(gui *Gui) *gocui.View {
+ 	// It safe assumption that only static contexts have tabs
+ 	context := gui.c.Context().CurrentStatic()
++	if context == types.Context(gui.State.Contexts.Workflows) || context == types.Context(gui.State.Contexts.WorkflowRuns) {
++		return gui.Views.PullRequests
++	}
+ 	view, _ := gui.g.View(context.GetViewName())
+ 	return view
+ }
 diff --git a/pkg/gui/views.go b/pkg/gui/views.go
-index 653c23c4b..b7cf51ee4 100644
+index 653c23c4b..674cf8dc2 100644
 --- a/pkg/gui/views.go
 +++ b/pkg/gui/views.go
-@@ -32,6 +32,7 @@ func (gui *Gui) orderedViewNameMappings() []viewNameMapping {
+@@ -32,6 +32,9 @@ func (gui *Gui) orderedViewNameMappings() []viewNameMapping {
  		{viewPtr: &gui.Views.Worktrees, name: "worktrees"},
  		{viewPtr: &gui.Views.Files, name: "files"},
  		{viewPtr: &gui.Views.Tags, name: "tags"},
 +		{viewPtr: &gui.Views.PullRequests, name: "pullRequests"},
++		{viewPtr: &gui.Views.Workflows, name: "workflows"},
++		{viewPtr: &gui.Views.WorkflowRuns, name: "workflowRuns"},
  		{viewPtr: &gui.Views.Remotes, name: "remotes"},
  		{viewPtr: &gui.Views.Branches, name: "localBranches"},
  		{viewPtr: &gui.Views.RemoteBranches, name: "remoteBranches"},
-@@ -228,6 +229,7 @@ func (gui *Gui) configureViewProperties() {
+@@ -228,6 +231,8 @@ func (gui *Gui) configureViewProperties() {
  	gui.Views.Worktrees.Title = gui.c.Tr.WorktreesTitle
  	gui.Views.Submodules.Title = gui.c.Tr.SubmodulesTitle
  	gui.Views.Tags.Title = gui.c.Tr.TagsTitle
 +	gui.Views.PullRequests.Title = gui.c.Tr.PullRequestsTitle
++	gui.Views.Workflows.Title = gui.c.Tr.WorkflowsTitle
  	gui.Views.Files.Title = gui.c.Tr.FilesTitle
  	gui.Views.MergeConflicts.Title = gui.c.Tr.MergeConflictsTitle
  	gui.Views.Limit.Title = gui.c.Tr.NotEnoughSpace
+diff --git a/pkg/gui/workflows.go b/pkg/gui/workflows.go
+new file mode 100644
+index 000000000..247ba61c7
+--- /dev/null
++++ b/pkg/gui/workflows.go
+@@ -0,0 +1,108 @@
++package gui
++
++import (
++	"github.com/jesseduffield/lazycore/pkg/boxlayout"
++	"github.com/jesseduffield/lazygit/pkg/gui/controllers"
++	"github.com/jesseduffield/lazygit/pkg/gui/types"
++	"github.com/samber/lo"
++)
++
++func (gui *Gui) attachWorkflowsControllers(common *controllers.ControllerCommon) {
++	contexts := gui.State.Contexts
++	run := controllers.NewWorkflowRunView(common)
++	workflows := controllers.NewWorkflowsController(common, run)
++	runs := controllers.NewWorkflowRunsController(common, run)
++
++	for _, context := range []types.Context{contexts.PullRequests, contexts.SubCommits, contexts.CommitFiles} {
++		controllers.AttachControllers(context, controllers.NewPullRequestsTabController(common, context, workflows))
++	}
++	controllers.AttachControllers(contexts.Workflows,
++		controllers.NewSideWindowControllerFactory(common).Create(contexts.Workflows),
++		controllers.NewSwitchToFocusedMainViewController(common, contexts.Workflows),
++		controllers.NewPullRequestsTabController(common, contexts.Workflows, workflows),
++		workflows,
++	)
++	controllers.AttachControllers(contexts.WorkflowRuns,
++		controllers.NewSideWindowControllerFactory(common).Create(contexts.WorkflowRuns),
++		controllers.NewSwitchToFocusedMainViewController(common, contexts.WorkflowRuns),
++		controllers.NewPullRequestsTabController(common, contexts.WorkflowRuns, workflows),
++		runs,
++	)
++	controllers.AttachControllers(contexts.Normal,
++		controllers.NewLentKeysController(common, contexts.Workflows, workflows),
++		controllers.NewLentKeysController(common, contexts.WorkflowRuns, runs),
++	)
++}
++
++// Below this height only the half used last is shown, on the whole panel.
++const minHeightForWorkflows = 9
++
++// splitPullRequestsPanel returns the two halves, which share a border line.
++func splitPullRequestsPanel(d boxlayout.Dimensions) (boxlayout.Dimensions, boxlayout.Dimensions, bool) {
++	if d.Y1-d.Y0+1 < minHeightForWorkflows {
++		return d, d, false
++	}
++	top, bottom := d, d
++	top.Y1 = (d.Y0 + d.Y1) / 2
++	bottom.Y0 = top.Y1
++	return top, bottom, true
++}
++
++// layoutPullRequestsPanel gives the lists of the pull requests tab their halves
++// while the panel shows one of them.
++func (gui *Gui) layoutPullRequestsPanel(context types.Context, d boxlayout.Dimensions) boxlayout.Dimensions {
++	contexts := gui.State.Contexts
++	upper, lower := contexts.PullRequests.UpperHalf().GetView(), gui.Views.Workflows
++	if contexts.Workflows.RunsOf != 0 {
++		lower = gui.Views.WorkflowRuns
++	}
++	active := gui.helpers.Window.GetViewNameForWindow(contexts.PullRequests.GetWindowName())
++	if active != upper.Name() && active != lower.Name() {
++		// Another panel can take over the files in the upper half without a focus change here
++		if context.GetView() == lower {
++			gui.helpers.Window.MoveToTopOfWindow(gui.helpers.Window.GetContextForWindow(contexts.PullRequests.GetWindowName()))
++		}
++		return d
++	}
++
++	top, bottom, split := splitPullRequestsPanel(d)
++	switch context.GetView() {
++	case upper, gui.Views.PullRequests:
++		return top
++	case lower:
++	case gui.Views.Workflows, gui.Views.WorkflowRuns:
++		return bottom
++	default:
++		return d
++	}
++
++	lower.FrameRunes = upper.FrameRunes
++	lower.Subtitle = ""
++	if split {
++		lower.FrameRunes = withTeeCorners(upper.FrameRunes)
++		// The lower half's border covers the one with the upper half's footer
++		lower.Subtitle = upper.Footer
++	}
++
++	// The active half is already above the panel's other views, so the other half
++	// goes above it, and below it again when only the active half is shown.
++	inactive := lo.Ternary(active == lower.Name(), upper.Name(), lower.Name())
++	_ = gui.g.SetViewOnTopOf(inactive, active)
++	if !split || active == lower.Name() {
++		_ = gui.g.SetViewOnTopOf(active, inactive)
++	}
++	return bottom
++}
++
++// showsUpperHalf reports whether the pull requests tab shows context in its upper
++// half while the lower half has the focus.
++func (gui *Gui) showsUpperHalf(context types.Context) bool {
++	contexts := gui.State.Contexts
++	active := gui.helpers.Window.GetContextForWindow(contexts.PullRequests.GetWindowName())
++	return context == contexts.PullRequests.UpperHalf() && (active == contexts.Workflows || active == contexts.WorkflowRuns)
++}
++
++func withTeeCorners(frameRunes []rune) []rune {
++	tees := map[rune][2]rune{'─': {'├', '┤'}, '═': {'╠', '╣'}, '━': {'┣', '┫'}, ' ': {' ', ' '}}[frameRunes[0]]
++	return frameRunesWithTopCorners(frameRunes, tees[0], tees[1])
++}
+diff --git a/pkg/gui/workflows_test.go b/pkg/gui/workflows_test.go
+new file mode 100644
+index 000000000..7d9a6a03d
+--- /dev/null
++++ b/pkg/gui/workflows_test.go
+@@ -0,0 +1,22 @@
++package gui
++
++import (
++	"testing"
++
++	"github.com/jesseduffield/lazycore/pkg/boxlayout"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestSplitPullRequestsPanel(t *testing.T) {
++	panel := boxlayout.Dimensions{X0: 0, X1: 20, Y0: 10, Y1: 18}
++	top, bottom, split := splitPullRequestsPanel(panel)
++	assert.True(t, split)
++	assert.Equal(t, boxlayout.Dimensions{X0: 0, X1: 20, Y0: 10, Y1: 14}, top)
++	assert.Equal(t, boxlayout.Dimensions{X0: 0, X1: 20, Y0: 14, Y1: 18}, bottom)
++
++	panel.Y1 = 17
++	top, bottom, split = splitPullRequestsPanel(panel)
++	assert.False(t, split)
++	assert.Equal(t, panel, top)
++	assert.Equal(t, panel, bottom)
++}
 diff --git a/pkg/i18n/english.go b/pkg/i18n/english.go
 index b71d084a6..3019051c4 100644
 --- a/pkg/i18n/english.go
@@ -3707,10 +6030,10 @@ index b71d084a6..3019051c4 100644
  }
 diff --git a/pkg/i18n/english_pull_requests.go b/pkg/i18n/english_pull_requests.go
 new file mode 100644
-index 000000000..d57382d22
+index 000000000..66150c72f
 --- /dev/null
 +++ b/pkg/i18n/english_pull_requests.go
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,183 @@
 +package i18n
 +
 +type PullRequestTranslations struct {
@@ -3763,6 +6086,44 @@ index 000000000..d57382d22
 +	UpdatingPullRequestBranch         string
 +	PullRequestBranchUpdated          string
 +	PullRequestBranchUpToDate         string
++	WorkflowsTitle                    string
++	WorkflowRunsDynamicTitle          string
++	WorkflowRunTitle                  string
++	ToggleWorkflows                   string
++	NoWorkflows                       string
++	NoWorkflowRuns                    string
++	RefreshWorkflows                  string
++	RefreshWorkflowRuns               string
++	RefreshWorkflowRun                string
++	FetchingWorkflows                 string
++	FetchingWorkflowRuns              string
++	ViewWorkflowRuns                  string
++	StartWorkflow                     string
++	StartWorkflowBranch               string
++	ConfirmStartWorkflow              string
++	ReadingWorkflowInputs             string
++	StartingWorkflow                  string
++	WorkflowStarted                   string
++	WorkflowNotStartable              string
++	CancelWorkflowRun                 string
++	ConfirmCancelWorkflowRun          string
++	RerunWorkflow                     string
++	RerunAllJobs                      string
++	RerunFailedJobs                   string
++	ConfirmRerunWorkflow              string
++	WorkflowRunNotFinished            string
++	WorkflowRunFinished               string
++	WorkflowRunNotFailed              string
++	ChangingWorkflowRun               string
++	WorkflowRunChanged                string
++	OpenWorkflowInBrowser             string
++	ConfirmOpenWorkflow               string
++	WorkflowDisabled                  string
++	LoadingJobLog                     string
++	NoJobLog                          string
++	JobLogNotReady                    string
++	EarlierLogLines                   string
++	ToggleWorkflowSteps               string
 +}
 +
 +func englishPullRequestTranslations() PullRequestTranslations {
@@ -3816,5 +6177,43 @@ index 000000000..d57382d22
 +		UpdatingPullRequestBranch:         "Updating pull request branch",
 +		PullRequestBranchUpdated:          "Pull request branch updated",
 +		PullRequestBranchUpToDate:         "Branch is up to date with its base, or you cannot update it",
++		WorkflowsTitle:                    "Workflows",
++		WorkflowRunsDynamicTitle:          "Runs of %s",
++		WorkflowRunTitle:                  "Workflow run",
++		ToggleWorkflows:                   "Switch between pull requests and workflows",
++		NoWorkflows:                       "No workflows",
++		NoWorkflowRuns:                    "No runs",
++		RefreshWorkflows:                  "Refresh workflows",
++		RefreshWorkflowRuns:               "Refresh runs",
++		RefreshWorkflowRun:                "Refresh run details",
++		FetchingWorkflows:                 "Fetching workflows",
++		FetchingWorkflowRuns:              "Fetching runs",
++		ViewWorkflowRuns:                  "View runs",
++		StartWorkflow:                     "Start workflow",
++		StartWorkflowBranch:               "Branch to run %s on",
++		ConfirmStartWorkflow:              "Start %s on %s?",
++		ReadingWorkflowInputs:             "Reading workflow inputs",
++		StartingWorkflow:                  "Starting workflow",
++		WorkflowStarted:                   "Workflow started",
++		WorkflowNotStartable:              "GitHub starts this workflow itself",
++		CancelWorkflowRun:                 "Cancel run",
++		ConfirmCancelWorkflowRun:          "Cancel run #%d of %s?",
++		RerunWorkflow:                     "Rerun",
++		RerunAllJobs:                      "Rerun all jobs",
++		RerunFailedJobs:                   "Rerun failed jobs",
++		ConfirmRerunWorkflow:              "%s of run #%d (%s)?",
++		WorkflowRunNotFinished:            "The run has not finished",
++		WorkflowRunFinished:               "The run has already finished",
++		WorkflowRunNotFailed:              "The run did not fail",
++		ChangingWorkflowRun:               "Sending request",
++		WorkflowRunChanged:                "Request accepted",
++		OpenWorkflowInBrowser:             "Open in browser",
++		ConfirmOpenWorkflow:               "Open %s in the browser?",
++		ToggleWorkflowSteps:               "Fold/unfold steps and logs",
++		WorkflowDisabled:                  "The workflow is disabled on GitHub",
++		LoadingJobLog:                     "Loading the log...",
++		NoJobLog:                          "No log on GitHub",
++		JobLogNotReady:                    "GitHub provides the log when the job ends",
++		EarlierLogLines:                   "... %d earlier lines",
 +	}
 +}

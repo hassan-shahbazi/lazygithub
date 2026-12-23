@@ -1,6 +1,6 @@
 # lazygithub
 
-A patch for [lazygit](https://github.com/jesseduffield/lazygit) that adds a "Pull requests" tab to the branches panel for GitHub remotes.
+A patch for [lazygit](https://github.com/jesseduffield/lazygit) that adds a "PR(gh)" tab with the pull requests and workflows of the repository to the branches panel, for GitHub remotes.
 
 Each tag of this repo matches the lazygit tag its patch applies to. Tag `v0.66.3` pins the `lazygit` submodule to lazygit `v0.66.3`.
 
@@ -44,10 +44,10 @@ git:
 
 | Key | Values | Default |
 | --- | --- | --- |
-| `git.pullRequests.enabled` | `true`, `false`. `false` stops all pull request requests and leaves the tab empty | `true` |
+| `git.pullRequests.enabled` | `true`, `false`. `false` stops all requests for pull requests and workflows, and leaves the tab empty | `true` |
 | `git.pullRequests.filter` | A GitHub web search filter, for example `is:open review-requested:@me` | `is:open` |
 | `git.pullRequests.style` | The leaf theme for pull request details: `arctic`, `forest`, `ocean`, `solarized-dark`, or a path to a TOML theme file. Empty uses leaf's own config | `""` |
-| `git.pullRequests.progressStyle` | The progress bar of running checks: `blocks` (`████░░░░░░`), `slanted` (`▰▰▰▰▱▱▱▱▱▱`), `braille` (`⣿⣿⣿⣿⡇⣀⣀⣀⣀⣀`) or `ascii` (`[####------]`) | `blocks` |
+| `git.pullRequests.progressStyle` | The progress bar of running checks and jobs: `blocks` (`████░░░░░░`), `slanted` (`▰▰▰▰▱▱▱▱▱▱`), `braille` (`⣿⣿⣿⣿⡇⣀⣀⣀⣀⣀`) or `ascii` (`[####------]`) | `blocks` |
 
 A `gui.sidePanels` setting of your own replaces the default panels. Add `pullRequests` to one of its panels to show the tab, for example `[branches, pullRequests, remotes, tags]`.
 
@@ -55,12 +55,13 @@ A `gui.sidePanels` setting of your own replaces the default panels. Add `pullReq
 
 The keys are lazygit's defaults. Rebinding the lazygit key in the second column moves the action with it.
 
-Pull requests tab:
+Pull requests, the upper half of the tab:
 
 | Key | lazygit key | Action |
 | --- | --- | --- |
+| `<tab>` | `universal.togglePanel` | Switch to the workflows |
 | `<space>` | `universal.select` | Check out the pull request branch |
-| `<enter>` | `universal.goInto` | View the commits the pull request adds to its base branch |
+| `<enter>` | `universal.goInto` | View the commits the pull request adds to its base branch, in place of the pull requests. `<tab>` still switches to the workflows and back, and `<esc>` goes back |
 | `e` | `universal.edit` | Open the description and comments in the editor |
 | `p` | `universal.pull` | Refresh the pull request details |
 | `r` | `files.refreshFiles` | Refresh only the checks |
@@ -77,7 +78,35 @@ Pull requests tab:
 
 The checks are folded into one row per workflow, with a progress bar of its finished jobs, and `=` shows them all. For one minute after the details load or `r` refreshes the checks, they update every 2 seconds without reloading the rest of the details. Selecting another pull request or panel stops the updates. `⏳` marks running checks and `🕒` those that have not started. Unfolded GitHub Actions jobs show a progress bar of their finished steps. Failed checks come first, then running and waiting ones, and 🔒 marks the checks required to merge.
 
-Custom commands bind to the tab with `context: 'pullRequests'`. `{{.SelectedPullRequest}}` has the fields `Number`, `Title`, `Url`, `State`, `Author`, `HeadRefName` and `HeadOwner`:
+Workflows, the lower half of the tab. The main view shows the latest run of the selected workflow, with the log of each step below its jobs:
+
+| Key | lazygit key | Action |
+| --- | --- | --- |
+| `<tab>` | `universal.togglePanel` | Switch to the upper half, with the pull requests, or the commits or files opened from one |
+| `<enter>` | `universal.goInto` | View the last 50 runs of the workflow, in place of the workflows |
+| `n` | `universal.new` | Start the workflow on a branch. Its inputs open in the editor first, and a confirmation shows them before anything starts |
+| `d` | `universal.remove` | Cancel the latest run, after a confirmation |
+| `r` | `files.refreshFiles` | Refresh the run in the main view |
+| `=` | `files.expandAll` | Fold or unfold the steps of the jobs and their logs. A folded log shows the last 10 lines of a step, or 50 of a failed one, and an unfolded log the last 2,000 |
+| `f` | `branches.fastForward` | Refresh the list of workflows |
+| `o` | `branches.createPullRequest` | Open in the browser, after a confirmation |
+
+Runs of a workflow. The main view shows the selected run, with its logs:
+
+| Key | lazygit key | Action |
+| --- | --- | --- |
+| `<tab>` | `universal.togglePanel` | Switch to the upper half, and back to the runs |
+| `<esc>` | `universal.return` | Back to the workflows |
+| `n` | `universal.new` | Rerun the failed jobs or all jobs, after a confirmation |
+| `d` | `universal.remove` | Cancel the run, after a confirmation |
+| `r`, `=`, `o` | | As for the workflows |
+| `f` | `branches.fastForward` | Refresh the list of runs |
+
+`▶` marks the workflows that can be started by hand. Disabled workflows and skipped runs and jobs are gray.
+
+While the tab has the focus, the workflows and runs refresh every 10 seconds. The run in the main view also updates every 2 seconds for the first minute, and then every 10 seconds until it ends. The logs start with failed jobs, and otherwise with the newest jobs and steps. The lines within a step keep their order. GitHub provides the log of a job only after the job ends, and does not name the steps in it, so a line within the first second of a step may show under the step before. When the panel is too low for both halves, it shows the one used last. Only workflows with a `workflow_dispatch` trigger on the chosen branch can be started.
+
+Custom commands bind to the pull requests with `context: 'pullRequests'`. `{{.SelectedPullRequest}}` has the fields `Number`, `Title`, `Url`, `State`, `Author`, `HeadRefName` and `HeadOwner`:
 
 ```yaml
 customCommands:
