@@ -4,6 +4,24 @@ A patch for [lazygit](https://github.com/jesseduffield/lazygit) that adds a "PR(
 
 Each tag of this repo matches the lazygit tag its patch applies to. Tag `v0.66.3` pins the `lazygit` submodule to lazygit `v0.66.3`.
 
+## Screenshots
+
+The pull requests of the repository, with its workflows below them:
+
+![The PR(gh) tab with pull requests in the upper half and workflows in the lower half](docs/list.png)
+
+A selected pull request, with its checks and description:
+
+![The checks and description of a pull request](docs/pull-request.png)
+
+The commits of that pull request, after `<enter>`, with the workflows still below them:
+
+![The commits of a pull request and the diff of the selected one](docs/pull-request-commits.png)
+
+A run of a workflow, with its jobs, steps and logs, after `<enter>` on the workflow and `=` to unfold the steps:
+
+![The jobs, steps and logs of a workflow run](docs/workflow-run.png)
+
 ## Requirements
 
 - `gh`, authenticated, to list pull requests
