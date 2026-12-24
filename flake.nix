@@ -2,14 +2,13 @@
   description = "lazygit with a GitHub pull requests tab";
 
   # The patch targets one lazygit version, so this nixpkgs must ship that version
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
     { self, nixpkgs }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "aarch64-darwin"
-        "x86_64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];

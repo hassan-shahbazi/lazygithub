@@ -2,7 +2,7 @@
 
 A patch for [lazygit](https://github.com/jesseduffield/lazygit) that adds a "PR(gh)" tab with the pull requests and workflows of the repository to the branches panel, for GitHub remotes.
 
-Each tag of this repo matches the lazygit tag its patch applies to. Tag `v0.66.3` pins the `lazygit` submodule to lazygit `v0.66.3`.
+Each tag of this repo matches the lazygit tag its patch applies to. Tag `0.68.0` pins the `lazygit` submodule to lazygit `v0.68.0`.
 
 ## Screenshots
 
@@ -30,7 +30,7 @@ A run of a workflow, with its jobs, steps and logs, after `<enter>` on the workf
 ## Build from source
 
 ```sh
-git clone --branch v0.66.3 https://github.com/<owner>/lazygithub
+git clone --branch 0.68.0 https://github.com/<owner>/lazygithub
 cd lazygithub
 make setup patch
 cd lazygit && go build
@@ -41,13 +41,13 @@ cd lazygit && go build
 The overlay patches `lazygit` from your nixpkgs. That nixpkgs must ship the lazygit version of the tag you use.
 
 ```nix
-inputs.lazygithub.url = "github:<owner>/lazygithub/v0.66.3";
+inputs.lazygithub.url = "github:<owner>/lazygithub/0.68.0";
 inputs.lazygithub.inputs.nixpkgs.follows = "nixpkgs";
 
 nixpkgs.overlays = [ inputs.lazygithub.overlays.default ];
 ```
 
-`nix run github:<owner>/lazygithub/v0.66.3` runs it with the nixpkgs locked in this repo.
+`nix run github:<owner>/lazygithub/0.68.0` runs it with the nixpkgs locked in this repo.
 
 ## Configuration
 
@@ -149,7 +149,7 @@ git -C lazygit checkout vX.Y.Z
 make patch            # resolve conflict markers by hand
 make diff
 make unpatch
-git add lazygit pr-tab.patch && git commit && git tag vX.Y.Z
+git add lazygit pr-tab.patch && git commit && git tag X.Y.Z
 ```
 
 Bump `nixpkgs` in `flake.nix` to a revision that ships lazygit `vX.Y.Z`.

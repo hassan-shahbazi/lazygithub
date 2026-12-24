@@ -2008,7 +2008,7 @@ index 000000000..21fac18c6
 +	return PullRequestsConfig{Enabled: true, Filter: "is:open", ProgressStyle: "blocks"}
 +}
 diff --git a/pkg/config/user_config.go b/pkg/config/user_config.go
-index 140defcf3..68461c317 100644
+index 96378beca..afa723e19 100644
 --- a/pkg/config/user_config.go
 +++ b/pkg/config/user_config.go
 @@ -376,6 +376,8 @@ type GitConfig struct {
@@ -2020,7 +2020,7 @@ index 140defcf3..68461c317 100644
  }
  
  type DiffRendererCommandType string
-@@ -891,7 +893,7 @@ func GetDefaultConfigForPlatform(platform string) *UserConfig {
+@@ -899,7 +901,7 @@ func GetDefaultConfigForPlatform(platform string) *UserConfig {
  			SidePanels: []SidePanel{
  				{"status"},
  				{"files", "worktrees", "submodules"},
@@ -2029,7 +2029,7 @@ index 140defcf3..68461c317 100644
  				{"commits", "reflog"},
  				{"stash"},
  			},
-@@ -993,6 +995,7 @@ func GetDefaultConfigForPlatform(platform string) *UserConfig {
+@@ -1001,6 +1003,7 @@ func GetDefaultConfigForPlatform(platform string) *UserConfig {
  			BranchPrefix:                 "",
  			ParseEmoji:                   false,
  			TruncateCopiedCommitHashesTo: 12,
@@ -2038,7 +2038,7 @@ index 140defcf3..68461c317 100644
  		Worktree: WorktreeConfig{
  			DefaultPath: "",
 diff --git a/pkg/config/user_config_validation.go b/pkg/config/user_config_validation.go
-index ef6f6c382..ed7ca1e46 100644
+index 96aab1704..106305d61 100644
 --- a/pkg/config/user_config_validation.go
 +++ b/pkg/config/user_config_validation.go
 @@ -54,6 +54,10 @@ func (config *UserConfig) Validate() error {
@@ -2053,18 +2053,18 @@ index ef6f6c382..ed7ca1e46 100644
  		return err
  	}
 diff --git a/pkg/gocui/gui.go b/pkg/gocui/gui.go
-index afc71a2ed..cd530c3a4 100644
+index f39c3f7f9..25c9de586 100644
 --- a/pkg/gocui/gui.go
 +++ b/pkg/gocui/gui.go
-@@ -2038,6 +2038,7 @@ func IsMouseScrollKey(keyName KeyName) bool {
+@@ -2198,6 +2198,7 @@ func IsMouseScrollKey(keyName KeyName) bool {
  func (g *Gui) execKeybindings(v *View, ev *GocuiEvent) error {
  	var globalKb *keybinding
  	var matchingParentViewKb *keybinding
 +	declined := false
  
- 	if g.IsPasting && v != nil && !v.Editable {
- 		return nil
-@@ -2075,10 +2076,13 @@ func (g *Gui) execKeybindings(v *View, ev *GocuiEvent) error {
+ 	// if we're searching, and we've hit n/N/Esc, we ignore the default keybinding
+ 	if v != nil && v.IsSearching() {
+@@ -2231,10 +2232,13 @@ func (g *Gui) execKeybindings(v *View, ev *GocuiEvent) error {
  				return err
  			}
  
@@ -2081,20 +2081,20 @@ index afc71a2ed..cd530c3a4 100644
  		}
  		if globalKb == nil && kb.viewName == "" {
 diff --git a/pkg/gui/context/context.go b/pkg/gui/context/context.go
-index 280f45642..e05c88733 100644
+index 3b54bfeb0..80ebdc895 100644
 --- a/pkg/gui/context/context.go
 +++ b/pkg/gui/context/context.go
-@@ -82,6 +82,9 @@ type ContextTree struct {
- 	Menu              *MenuContext
- 	Branches          *BranchesContext
- 	Tags              *TagsContext
-+	PullRequests      *PullRequestsContext
-+	Workflows         *WorkflowsContext
-+	WorkflowRuns      *WorkflowRunsContext
- 	LocalCommits      *LocalCommitsContext
- 	CommitFiles       *CommitFilesContext
- 	Remotes           *RemotesContext
-@@ -125,6 +128,9 @@ func (self *ContextTree) Flatten() []types.Context {
+@@ -83,6 +83,9 @@ type ContextTree struct {
+ 	Menu                 *MenuContext
+ 	Branches             *BranchesContext
+ 	Tags                 *TagsContext
++	PullRequests         *PullRequestsContext
++	Workflows            *WorkflowsContext
++	WorkflowRuns         *WorkflowRunsContext
+ 	LocalCommits         *LocalCommitsContext
+ 	CommitFiles          *CommitFilesContext
+ 	Remotes              *RemotesContext
+@@ -127,6 +130,9 @@ func (self *ContextTree) Flatten() []types.Context {
  		self.Remotes,
  		self.RemoteBranches,
  		self.Tags,
@@ -2228,7 +2228,7 @@ index 000000000..1e248f1cf
 +	assert.Equal(t, types.Context(pullRequests), pullRequests.UpperHalf())
 +}
 diff --git a/pkg/gui/context/setup.go b/pkg/gui/context/setup.go
-index 04d035388..09d72dbe6 100644
+index f0424c48d..295968d0f 100644
 --- a/pkg/gui/context/setup.go
 +++ b/pkg/gui/context/setup.go
 @@ -37,6 +37,9 @@ func NewContextTree(c *ContextCommon) *ContextTree {
@@ -2338,10 +2338,10 @@ index 000000000..eb2c2f766
 +	}
 +}
 diff --git a/pkg/gui/controllers.go b/pkg/gui/controllers.go
-index 39d03ef9d..62ff34509 100644
+index 68b5a7b71..766c5b9a1 100644
 --- a/pkg/gui/controllers.go
 +++ b/pkg/gui/controllers.go
-@@ -300,6 +300,8 @@ func (gui *Gui) resetHelpersAndControllers() {
+@@ -334,6 +334,8 @@ func (gui *Gui) resetHelpersAndControllers() {
  		tagsController,
  	)
  
@@ -2351,10 +2351,10 @@ index 39d03ef9d..62ff34509 100644
  		submodulesController,
  	)
 diff --git a/pkg/gui/controllers/helpers/refresh_helper.go b/pkg/gui/controllers/helpers/refresh_helper.go
-index 4b3d1c429..6175ddd52 100644
+index a0ed706c8..3e416fe94 100644
 --- a/pkg/gui/controllers/helpers/refresh_helper.go
 +++ b/pkg/gui/controllers/helpers/refresh_helper.go
-@@ -40,6 +40,8 @@ type RefreshHelper struct {
+@@ -47,6 +47,8 @@ type RefreshHelper struct {
  	// still triggers the prompt there.
  	githubBaseRemotePromptDismissed map[string]bool
  
@@ -2363,23 +2363,23 @@ index 4b3d1c429..6175ddd52 100644
  	// Last observed refs+HEAD fingerprint, used by the background poller to
  	// decide whether a real refresh is needed. Written at the end of every
  	// refresh that re-read refs/commits, read by the poller.
-@@ -1754,6 +1756,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
- 		self.onUIThreadUnlessRepoChanged(env, func() {
+@@ -2107,6 +2109,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
+ 
  			self.c.Model().PullRequests = nil
  			self.c.Model().PullRequestsMap = nil
 +			self.clearOpenPullRequests()
  		})
  	}
  
-@@ -1774,6 +1777,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
+@@ -2127,6 +2130,7 @@ func (self *RefreshHelper) refreshGithubPullRequests(branches []*models.Branch,
  	}
  
- 	self.setGithubPullRequests(baseInfo, branches, env)
+ 	self.setGithubPullRequests(load, baseInfo, branches, env)
 +	self.refreshOpenPullRequestsIfNotLoaded(baseInfo, env)
  }
  
  type githubRemoteInfo struct {
-@@ -1853,6 +1857,7 @@ func (self *RefreshHelper) promptForBaseGithubRepo(githubRemotes []githubRemoteI
+@@ -2206,6 +2210,7 @@ func (self *RefreshHelper) promptForBaseGithubRepo(githubRemotes []githubRemoteI
  					if err := self.c.Git().GitHub.SetConfiguredBaseRemoteName(info.remote.Name); err != nil {
  						self.c.Log.Error(err)
  					}
@@ -2389,10 +2389,10 @@ index 4b3d1c429..6175ddd52 100644
  					return nil
 diff --git a/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
 new file mode 100644
-index 000000000..eec3c9b3c
+index 000000000..eb13689af
 --- /dev/null
 +++ b/pkg/gui/controllers/helpers/refresh_helper_pull_requests.go
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,241 @@
 +package helpers
 +
 +import (
@@ -2480,10 +2480,20 @@ index 000000000..eec3c9b3c
 +	return exists
 +}
 +
++// remotesFromWorker reads the remotes on the UI thread, since a worker must not touch the model.
++func (self *RefreshHelper) remotesFromWorker() []*models.Remote {
++	result := make(chan []*models.Remote, 1)
++	self.c.OnUIThreadContentOnlyBackground(func() error {
++		result <- self.c.Model().Remotes
++		return nil
++	})
++	return <-result
++}
++
 +// githubBase returns the authenticated base GitHub remote of the current repo,
 +// or nil without an error when the repo has no GitHub remote at all.
-+func (self *RefreshHelper) githubBase() (*githubRemoteInfo, error) {
-+	githubRemotes := self.getGithubRemotes(self.c.Model().Remotes, refreshEnv{git: self.c.Git()})
++func (self *RefreshHelper) githubBase(remotes []*models.Remote) (*githubRemoteInfo, error) {
++	githubRemotes := self.getGithubRemotes(remotes, refreshEnv{git: self.c.Git()})
 +	if len(githubRemotes) == 0 {
 +		return nil, nil
 +	}
@@ -2498,8 +2508,8 @@ index 000000000..eec3c9b3c
 +	return baseInfo, nil
 +}
 +
-+func (self *RefreshHelper) requireGithubBase() (*githubRemoteInfo, error) {
-+	baseInfo, err := self.githubBase()
++func (self *RefreshHelper) requireGithubBase(remotes []*models.Remote) (*githubRemoteInfo, error) {
++	baseInfo, err := self.githubBase(remotes)
 +	if err == nil && baseInfo == nil {
 +		err = errors.New(self.c.Tr.NoGithubBaseRemote)
 +	}
@@ -2513,7 +2523,7 @@ index 000000000..eec3c9b3c
 +		return nil
 +	}
 +
-+	baseInfo, err := self.githubBase()
++	baseInfo, err := self.githubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2537,9 +2547,9 @@ index 000000000..eec3c9b3c
 +	return nil
 +}
 +
-+// GithubBase returns the base GitHub remote and the repo it points at.
++// GithubBase returns the base GitHub remote and the repo it points at. It runs on the UI thread.
 +func (self *RefreshHelper) GithubBase() (*models.Remote, *hosting_service.ServiceInfo, error) {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.c.Model().Remotes)
 +	if err != nil {
 +		return nil, nil, err
 +	}
@@ -2547,7 +2557,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) FetchPullRequestDetails(number int) (*models.GithubPullRequestDetails, error) {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2555,7 +2565,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) FetchPullRequestChecks(number int) ([]models.GithubCheck, error) {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2563,7 +2573,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) AddPullRequestComment(nodeID string, body string) error {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2571,7 +2581,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) AddPullRequestLineComment(number int, c git_commands.PullRequestLineComment) error {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2579,7 +2589,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) FetchPullRequestMergeMethods() ([]string, error) {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2587,7 +2597,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) MergePullRequest(nodeID string, method string) error {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2595,7 +2605,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) UpdatePullRequestBranch(nodeID string, method string) error {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2603,7 +2613,7 @@ index 000000000..eec3c9b3c
 +}
 +
 +func (self *RefreshHelper) SubmitPullRequestReview(nodeID string, event string, body string) error {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2612,7 +2622,7 @@ index 000000000..eec3c9b3c
 +
 +// OnGithubBase calls f with the base GitHub repo and its token.
 +func (self *RefreshHelper) OnGithubBase(f func(repo *hosting_service.ServiceInfo, token string) error) error {
-+	baseInfo, err := self.requireGithubBase()
++	baseInfo, err := self.requireGithubBase(self.remotesFromWorker())
 +	if err != nil {
 +		return err
 +	}
@@ -2684,10 +2694,10 @@ index 000000000..3571edc10
 +	return self.c.Context().CurrentSide() == self.side
 +}
 diff --git a/pkg/gui/controllers/main_view_controller.go b/pkg/gui/controllers/main_view_controller.go
-index 1ff6c52bb..c2ed37d66 100644
+index d91b61af5..74e6eb5d5 100644
 --- a/pkg/gui/controllers/main_view_controller.go
 +++ b/pkg/gui/controllers/main_view_controller.go
-@@ -211,9 +211,9 @@ func (self *MainViewController) GetKeybindings(opts types.KeybindingsOpts) []*ty
+@@ -220,9 +220,9 @@ func (self *MainViewController) GetKeybindings(opts types.KeybindingsOpts) []*ty
  		},
  		{
  			Keys:            opts.GetKeys(opts.Config.Files.CommitChanges),
@@ -2699,7 +2709,7 @@ index 1ff6c52bb..c2ed37d66 100644
  			Tooltip:         self.c.Tr.CommitTooltip,
  		},
  		{
-@@ -224,9 +224,9 @@ func (self *MainViewController) GetKeybindings(opts types.KeybindingsOpts) []*ty
+@@ -233,9 +233,9 @@ func (self *MainViewController) GetKeybindings(opts types.KeybindingsOpts) []*ty
  		},
  		{
  			Keys:            opts.GetKeys(opts.Config.Files.CommitChangesWithEditor),
@@ -2927,10 +2937,10 @@ index 000000000..570cddf08
 +}
 diff --git a/pkg/gui/controllers/pull_requests_controller.go b/pkg/gui/controllers/pull_requests_controller.go
 new file mode 100644
-index 000000000..608714089
+index 000000000..56798e4d0
 --- /dev/null
 +++ b/pkg/gui/controllers/pull_requests_controller.go
-@@ -0,0 +1,724 @@
+@@ -0,0 +1,722 @@
 +package controllers
 +
 +import (
@@ -3362,16 +3372,14 @@ index 000000000..608714089
 +		DescriptionTitle: c.Tr.PullRequestCommentBodyTitle,
 +		PreserveMessage:  false,
 +		OnConfirm: func(summary string, description string) error {
-+			if c.UserConfig().Git.Commit.AutoWrapCommitMessage {
-+				description = helpers.TryRemoveHardLineBreaks(description, c.UserConfig().Git.Commit.AutoWrapWidth)
-+			}
++			description = c.Helpers().Commits.TryRemoveHardLineBreaksIfAutoWrapping(description)
 +			body := summary
 +			if description != "" {
 +				body = summary + "\n\n" + description
 +			}
 +			return send(body)
 +		},
-+		OnSwitchToEditor: func(path string) error {
++		OnSwitchToEditor: func(path string, _ string, _ string) error {
 +			return commentInEditor(c, path, send)
 +		},
 +	})
@@ -4620,10 +4628,10 @@ index 000000000..19359c45a
 +	assert.Equal(t, "target=staging\nquery=a=b", summary)
 +}
 diff --git a/pkg/gui/layout.go b/pkg/gui/layout.go
-index ccc83b1e9..8a75e7324 100644
+index a3620cc77..565f0fc42 100644
 --- a/pkg/gui/layout.go
 +++ b/pkg/gui/layout.go
-@@ -67,7 +67,9 @@ func (gui *Gui) layout(g *gocui.Gui) error {
+@@ -68,7 +68,9 @@ func (gui *Gui) layout(g *gocui.Gui) error {
  			return nil, err
  		}
  
@@ -4634,7 +4642,7 @@ index ccc83b1e9..8a75e7324 100644
  			// view not specified in dimensions object: so create the view and hide it
  			// making the view take up the whole space in the background in case it needs
  			// to render content as soon as it appears, because lazyloaded content (via a pty task)
-@@ -177,7 +179,7 @@ func (gui *Gui) layout(g *gocui.Gui) error {
+@@ -178,7 +180,7 @@ func (gui *Gui) layout(g *gocui.Gui) error {
  		// windows below it.
  		_, windowHasDimensions := viewDimensions[context.GetWindowName()]
  		view.Visible = windowHasDimensions &&
@@ -5749,7 +5757,7 @@ index 000000000..d7526b1fa
 +	}
 +}
 diff --git a/pkg/gui/services/custom_commands/session_state_loader.go b/pkg/gui/services/custom_commands/session_state_loader.go
-index a524d13a1..9ea674fe6 100644
+index ab668c8be..d184066f8 100644
 --- a/pkg/gui/services/custom_commands/session_state_loader.go
 +++ b/pkg/gui/services/custom_commands/session_state_loader.go
 @@ -209,6 +209,7 @@ type SessionState struct {
@@ -5798,10 +5806,10 @@ index 8b327b197..5c94afd00 100644
 +	contextTree.WorkflowRuns.SetWindowName(contextTree.PullRequests.GetWindowName())
  }
 diff --git a/pkg/gui/types/common.go b/pkg/gui/types/common.go
-index 7665e96e6..d95d3249b 100644
+index 20ee8b8b2..30165c730 100644
 --- a/pkg/gui/types/common.go
 +++ b/pkg/gui/types/common.go
-@@ -371,6 +371,12 @@ type Model struct {
+@@ -411,6 +411,12 @@ type Model struct {
  	PullRequests    []*models.GithubPullRequest
  	PullRequestsMap map[string]*models.GithubPullRequest
  
@@ -5815,7 +5823,7 @@ index 7665e96e6..d95d3249b 100644
  	// When in filtering mode we only include the ones that match the given path
  	FilteredReflogCommits []*models.Commit
 diff --git a/pkg/gui/types/views.go b/pkg/gui/types/views.go
-index 2dff6c2cb..9aeb51caf 100644
+index 0ab0484ef..69e345f0f 100644
 --- a/pkg/gui/types/views.go
 +++ b/pkg/gui/types/views.go
 @@ -10,6 +10,9 @@ type Views struct {
@@ -5829,7 +5837,7 @@ index 2dff6c2cb..9aeb51caf 100644
  	ReflogCommits  *gocui.View
  	Commits        *gocui.View
 diff --git a/pkg/gui/view_helpers.go b/pkg/gui/view_helpers.go
-index ff1cb1073..b2150e522 100644
+index fc4a93f09..a62168cb9 100644
 --- a/pkg/gui/view_helpers.go
 +++ b/pkg/gui/view_helpers.go
 @@ -131,6 +131,9 @@ func (gui *Gui) handlePrevTab() error {
@@ -5843,7 +5851,7 @@ index ff1cb1073..b2150e522 100644
  	return view
  }
 diff --git a/pkg/gui/views.go b/pkg/gui/views.go
-index 653c23c4b..674cf8dc2 100644
+index d24e15df0..c33644426 100644
 --- a/pkg/gui/views.go
 +++ b/pkg/gui/views.go
 @@ -32,6 +32,9 @@ func (gui *Gui) orderedViewNameMappings() []viewNameMapping {
@@ -5856,7 +5864,7 @@ index 653c23c4b..674cf8dc2 100644
  		{viewPtr: &gui.Views.Remotes, name: "remotes"},
  		{viewPtr: &gui.Views.Branches, name: "localBranches"},
  		{viewPtr: &gui.Views.RemoteBranches, name: "remoteBranches"},
-@@ -228,6 +231,8 @@ func (gui *Gui) configureViewProperties() {
+@@ -252,6 +255,8 @@ func (gui *Gui) configureViewProperties() {
  	gui.Views.Worktrees.Title = gui.c.Tr.WorktreesTitle
  	gui.Views.Submodules.Title = gui.c.Tr.SubmodulesTitle
  	gui.Views.Tags.Title = gui.c.Tr.TagsTitle
@@ -6008,10 +6016,10 @@ index 000000000..7d9a6a03d
 +	assert.Equal(t, panel, bottom)
 +}
 diff --git a/pkg/i18n/english.go b/pkg/i18n/english.go
-index b71d084a6..3019051c4 100644
+index f03c0e291..d4270777f 100644
 --- a/pkg/i18n/english.go
 +++ b/pkg/i18n/english.go
-@@ -1036,6 +1036,8 @@ type TranslationSet struct {
+@@ -1116,6 +1116,8 @@ type TranslationSet struct {
  	UseCurrentChanges                        string
  	UseIncomingChanges                       string
  	UseBothChanges                           string
@@ -6020,7 +6028,7 @@ index b71d084a6..3019051c4 100644
  }
  
  type Bisect struct {
-@@ -2467,5 +2469,7 @@ keybinding:
+@@ -2637,5 +2639,7 @@ keybinding:
      confirmInEditor: [<alt+enter>, <ctrl+s>]
  `,
  		},
@@ -6217,3 +6225,45 @@ index 000000000..66150c72f
 +		EarlierLogLines:                   "... %d earlier lines",
 +	}
 +}
+diff --git a/pkg/integration/components/view_driver.go b/pkg/integration/components/view_driver.go
+index 93b833313..4036bbd61 100644
+--- a/pkg/integration/components/view_driver.go
++++ b/pkg/integration/components/view_driver.go
+@@ -640,7 +640,7 @@ func (self *ViewDriver) Focus() *ViewDriver {
+ 	windows := []window{
+ 		{name: "status", viewNames: []string{"status"}},
+ 		{name: "files", viewNames: []string{"files", "worktrees", "submodules"}},
+-		{name: "branches", viewNames: []string{"localBranches", "remotes", "tags"}},
++		{name: "branches", viewNames: []string{"localBranches", "pullRequests", "remotes", "tags"}},
+ 		{name: "commits", viewNames: []string{"commits", "reflogCommits"}},
+ 		{name: "stash", viewNames: []string{"stash"}},
+ 	}
+diff --git a/pkg/integration/components/views.go b/pkg/integration/components/views.go
+index f3338aab7..dacc14f1a 100644
+--- a/pkg/integration/components/views.go
++++ b/pkg/integration/components/views.go
+@@ -78,6 +78,10 @@ func (self *Views) RemoteBranches() *ViewDriver {
+ 	return self.regularView("remoteBranches")
+ }
+ 
++func (self *Views) PullRequests() *ViewDriver {
++	return self.regularView("pullRequests")
++}
++
+ func (self *Views) Tags() *ViewDriver {
+ 	return self.regularView("tags")
+ }
+diff --git a/pkg/integration/tests/ui/switch_tab_with_panel_jump_keys.go b/pkg/integration/tests/ui/switch_tab_with_panel_jump_keys.go
+index 4411cb3c6..8354e9252 100644
+--- a/pkg/integration/tests/ui/switch_tab_with_panel_jump_keys.go
++++ b/pkg/integration/tests/ui/switch_tab_with_panel_jump_keys.go
+@@ -21,6 +21,9 @@ var SwitchTabWithPanelJumpKeys = NewIntegrationTest(NewIntegrationTestArgs{
+ 		t.Views().Branches().IsFocused().
+ 			Press(keys.Universal.JumpToBlock[2])
+ 
++		t.Views().PullRequests().IsFocused().
++			Press(keys.Universal.JumpToBlock[2])
++
+ 		t.Views().Remotes().IsFocused().
+ 			Press(keys.Universal.JumpToBlock[2])
+ 
